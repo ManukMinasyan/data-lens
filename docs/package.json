@@ -1,0 +1,25 @@
+{
+    "name": "data-lens-docs",
+    "scripts": {
+        "dev": "nuxt dev --extends docus",
+        "build": "nuxt build --extends docus",
+        "generate": "nuxt build --preset github_pages",
+        "preview": "nuxt preview"
+    },
+    "dependencies": {
+        "@nuxt/image": "^1.11.0",
+        "@nuxt/scripts": "^0.12.1",
+        "@nuxt/ui": "^4.10.0",
+        "@unhead/vue": "^2.0.17",
+        "better-sqlite3": "^12.4.1",
+        "docus": "^5.12.3",
+        "nuxt": "^4.5.2",
+        "typescript": "^5.9.2"
+    },
+    "devDependencies": {
+        "cac": "^6.7.14",
+        "commander": "^15.0.0",
+        "zod": "^4.3.5",
+        "zod-to-json-schema": "^3.25.1"
+    }
+}

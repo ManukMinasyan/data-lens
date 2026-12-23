@@ -1,0 +1,101 @@
+{
+    "name": "padmission/data-lens",
+    "description": "Provides a Custom Report Resource for your Filament application that allows users to build their own tables and export the data to CSV.",
+    "keywords": [
+        "Padmission",
+        "laravel",
+        "data-lens"
+    ],
+    "homepage": "https://padmission.github.io/data-lens/",
+    "support": {
+        "issues": "https://github.com/Padmission/data-lens/issues",
+        "source": "https://github.com/Padmission/data-lens"
+    },
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "Padmission",
+            "email": "datalens@padmission.com",
+            "role": "Developer"
+        }
+    ],
+    "require": {
+        "php": "^8.3",
+        "filament/filament": "^5.12.1",
+        "illuminate/contracts": "^12.0|^13.0",
+        "rlanvin/php-rrule": "^3.0",
+        "spatie/laravel-data": "^4.0",
+        "spatie/laravel-package-tools": "^1.15.0",
+        "spatie/simple-excel": "^3.0"
+    },
+    "require-dev": {
+        "larastan/larastan": "^3.0",
+        "laravel/pint": "^1.0",
+        "nunomaduro/collision": "^8.1",
+        "orchestra/testbench": "^10.0|^11.0",
+        "pestphp/pest": "^4.0|^5.3.6",
+        "pestphp/pest-plugin-arch": "^4.0|^5.0",
+        "pestphp/pest-plugin-browser": "^4.0|^5.2",
+        "pestphp/pest-plugin-laravel": "^4.0|^5.0",
+        "phpstan/extension-installer": "^1.4",
+        "phpstan/phpstan": "^2.1 !=2.3.4",
+        "phpstan/phpstan-deprecation-rules": "^2.0",
+        "phpstan/phpstan-phpunit": "^2.0",
+        "rector/rector": "^2.9",
+        "relaticle/custom-fields": "^3.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Padmission\\DataLens\\": "src/",
+            "Padmission\\DataLens\\Database\\Factories\\": "database/factories/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Padmission\\DataLens\\Tests\\": "tests/",
+            "Padmission\\DataLens\\Tests\\Database\\Factories\\": "tests/database/factories/"
+        }
+    },
+    "scripts": {
+        "post-autoload-dump": "@php ./vendor/bin/testbench package:discover --ansi",
+        "analyse": "vendor/bin/phpstan analyse",
+        "lint": "rector && pint",
+        "refactor": "rector",
+        "test:lint": "pint --test --parallel",
+        "test:refactor": "rector --dry-run",
+        "test:pest": "vendor/bin/pest --no-coverage",
+        "test:pest:shard": "vendor/bin/pest --testsuite=Package --no-coverage --parallel --do-not-fail-on-empty-test-suite --shard",
+        "test:update-shards": "vendor/bin/pest --testsuite=Package --no-coverage --parallel --update-shards",
+        "test:browser": "vendor/bin/pest --testsuite=Browser --no-coverage",
+        "format": "vendor/bin/pint",
+        "test": [
+            "@test:lint",
+            "@test:refactor",
+            "@test:pest"
+        ]
+    },
+    "config": {
+        "sort-packages": true,
+        "allow-plugins": {
+            "pestphp/pest-plugin": true,
+            "phpstan/extension-installer": true
+        },
+        "audit": {
+            "ignore": {
+                "PKSA-fzw3-cjhk-3239": "Reader-only DoS in openspout (fixed in 5.16.1). Data Lens only writes spreadsheets, and Filament 5.12 still requires openspout ^4.23."
+            }
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Padmission\\DataLens\\DataLensServiceProvider"
+            ],
+            "aliases": {
+                "DataLens": "Padmission\\DataLens\\Facades\\CustomReports"
+            }
+        }
+    },
+    "minimum-stability": "beta",
+    "prefer-stable": true
+}
