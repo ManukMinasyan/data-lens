@@ -20,18 +20,12 @@ export default defineNuxtConfig({
         },
     },
     appConfig: {
-        docus: {
-            url: `https://padmission.github.io${baseURL}`,
-            image: `${baseURL}og-image.png`,
-            header: {
-                logo: {
-                    light: `${baseURL}logo-light.svg`,
-                    dark: `${baseURL}logo-dark.svg`,
-                },
+        header: {
+            logo: {
+                light: `${baseURL}logo-light.svg`,
+                dark: `${baseURL}logo-dark.svg`,
+                favicon: `${baseURL}favicon.svg`,
             },
-        },
-        seo: {
-            ogImage: `${baseURL}og-image.png`,
         },
     },
     app: {

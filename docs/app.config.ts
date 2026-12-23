@@ -4,14 +4,11 @@ export default defineAppConfig({
         // repository sub-directory or they resolve to a non-existent path.
         rootDir: 'docs',
     },
-    docus: {
+    header: {
         title: 'Data Lens',
-        description: 'Custom reporting for Laravel Filament — build dynamic reports, calculated fields, and exports.',
-        header: {
-            logo: {
-                alt: 'Data Lens Logo',
-            }
-        }
+        logo: {
+            alt: 'Data Lens',
+        },
     },
     seo: {
         title: 'Data Lens',
