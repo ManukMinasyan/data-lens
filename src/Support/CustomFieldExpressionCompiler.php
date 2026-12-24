@@ -208,7 +208,7 @@ class CustomFieldExpressionCompiler
                 $aliased,
                 "{$previousTable}.{$relation->getForeignKeyName()}",
                 '=',
-                "{$alias}." . (new $morphTarget)->getKeyName(),
+                "{$alias}." . ($relation->getOwnerKeyName() ?? (new $morphTarget)->getKeyName()),
             )->where("{$previousTable}.{$relation->getMorphType()}", (new $morphTarget)->getMorphClass());
 
             return;

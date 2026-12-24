@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Padmission\DataLens\Support;
 
+use Illuminate\Contracts\Database\Query\Expression as ExpressionContract;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -38,17 +39,19 @@ use Throwable;
  *
  * One-of-many and HasOneThrough hops go through Laravel's
  * getRelationExistenceQuery() + mergeConstraintsFrom() so ofMany aggregate
- * joins and relation-query wheres travel with the operand. Alone, that query
- * reads the field itself. Inside a longer path it reads only the key of the
+ * joins and relation-query wheres travel with the operand. At the end of a path
+ * that query reads the field itself. In the middle it reads only the key of the
  * row the relation resolves, and the related table joins the path on that key,
- * so the "which row" rule stays Laravel's at every depth. Plain to-one hops
- * (including nested / morph-branch / self-referential) use an aliased join
- * path and merge the related model's global scopes plus the relation query's
- * own wheres and ordering onto that alias.
+ * so the "which row" rule stays Laravel's at every depth. An ordered to-one hop
+ * in the middle does the same, because a plain join would let a later hop drop
+ * the row the order puts first. So does a hop with raw SQL, which cannot be
+ * pointed at an alias. Other to-one hops (including nested / morph-branch /
+ * self-referential) use an aliased join path and merge the relation query's own
+ * wheres and ordering plus the related model's global scopes onto that alias.
  *
  * The aliased path rebuilds a relation by hand, so it can only honour query
  * state it knows how to requalify. Anything else it would silently drop —
- * a relation-defined join, a group or having — makes the operand degrade to
+ * a relation-defined join, a group, having or offset — makes the operand degrade to
  * NULL instead. Answering with a row the relation excludes is the failure this
  * whole class exists to avoid.
  */
@@ -143,12 +146,6 @@ class RelationColumnExpressionCompiler
                 return null;
             }
 
-            $usesExistenceQuery = self::usesExistenceQuery($relation);
-
-            if (! $usesExistenceQuery && ! self::hasOnlyExpressibleQueryState($relation->getQuery()->getQuery(), $segment, 'relation')) {
-                return null;
-            }
-
             $relatedModel = self::relatedModelFor($currentModel, $segment, $relation, $morphTarget);
 
             if (! $relatedModel instanceof Model) {
@@ -163,21 +160,44 @@ class RelationColumnExpressionCompiler
 
             $previousAlias = $alias;
             $alias = self::ALIAS_PREFIX . $index;
-            $aliased = $relatedModel->getTable() . ' as ' . $alias;
+            $isLast = $index === count($segments) - 1;
 
-            if ($usesExistenceQuery) {
-                $subQuery = self::joinResolvedRow($subQuery, $currentModel, $relation, $segment, $previousAlias, $relatedModel, $alias);
+            $relationQuery = $relation->getQuery()->getQuery();
+            $scopedQuery = self::scopedQuery($relation, $relatedModel);
 
-                if (! $subQuery instanceof Builder) {
+            if (self::usesExistenceQuery($relation) || self::needsResolvedRow($relation, $relationQuery, $scopedQuery, $isLast, count($segments))) {
+                $relatedField = self::readableField($relatedModel, $isLast ? $field : null);
+
+                if ($relatedField === null) {
                     return null;
+                }
+
+                $resolved = self::resolveRow($subQuery, $currentModel, $relation, $segment, $previousAlias, $relatedModel, $alias, $relatedField, $isLast);
+
+                if (! $resolved instanceof Builder) {
+                    return $resolved;
                 }
 
                 // The existence query already applied the related model's scopes and the
                 // relation's own constraints when it picked the row.
+                $subQuery = $resolved;
                 $currentModel = $relatedModel;
 
                 continue;
             }
+
+            if (! self::hasOnlyExpressibleQueryState($relationQuery, $segment, 'relation')
+                || ! self::hasOnlyExpressibleQueryState($scopedQuery, $relatedModel::class, 'global scope')) {
+                return null;
+            }
+
+            // Only a MorphTo gets here with raw SQL. It has no existence query to run that SQL in,
+            // and in a longer path the SQL would name a table that is only there under an alias.
+            if (count($segments) > 1 && (self::hasRawSql($relationQuery) || self::hasRawSql($scopedQuery))) {
+                return null;
+            }
+
+            $aliased = $relatedModel->getTable() . ' as ' . $alias;
 
             if ($index === 0) {
                 $subQuery = $relatedModel->getConnection()->table($aliased);
@@ -186,14 +206,9 @@ class RelationColumnExpressionCompiler
                 self::joinHop($subQuery, $relation, $previousAlias, $aliased, $alias, $morphTarget);
             }
 
-            // Global scopes first: they define which rows of the related model
-            // exist at all, and a raw connection builder applies none of them
-            // (soft deletes included — hence no separate trashed check).
-            if (! self::applyModelScopes($subQuery, $relatedModel, $alias)) {
-                return null;
-            }
-
-            self::applyRelationConstraints($subQuery, $relation, $alias);
+            // The relation's own ordering first, then the related model's scopes, as Eloquent applies them.
+            self::applyConstraints($subQuery, $relationQuery, $relation->getRelated()->getTable(), $alias);
+            self::applyConstraints($subQuery, $scopedQuery, $relatedModel->getTable(), $alias);
 
             $currentModel = $relatedModel;
         }
@@ -212,11 +227,11 @@ class RelationColumnExpressionCompiler
     }
 
     /**
-     * Join the related table on the key of the one row the relation resolves for the
-     * previous hop. The key comes from a correlated existence query whose parent is the
-     * previous hop's alias.
+     * Read the one row the relation resolves for the previous hop, through a correlated
+     * existence query whose parent is the previous hop's alias. The last hop selects its
+     * field from that query. A hop in the middle joins the related table on the row's key.
      */
-    private static function joinResolvedRow(
+    private static function resolveRow(
         ?Builder $subQuery,
         Model $currentModel,
         Relation $relation,
@@ -224,25 +239,22 @@ class RelationColumnExpressionCompiler
         string $previousAlias,
         Model $relatedModel,
         string $alias,
-    ): ?Builder {
+        string $field,
+        bool $isLast,
+    ): Builder | CompiledExpression | null {
         $parent = self::onReportingConnection($currentModel);
-        $aliased = $relatedModel->getTable() . ' as ' . $alias;
+        $parentTable = $currentModel->getTable();
 
         if ($subQuery instanceof Builder) {
             $parentTable = $previousAlias;
-            $subQuery->crossJoin($aliased);
-        } elseif (self::readsTable($relation, $currentModel->getTable())) {
+        } elseif (self::readsTable($relation, $parentTable)) {
             // Inside the existence query the relation's own table would hide the outer row of
             // the same name, so the outer row is read again under an alias.
             $parentTable = self::BASE_ALIAS;
             $key = $currentModel->getKeyName();
             $subQuery = $relatedModel->getConnection()
                 ->table($currentModel->getTable() . ' as ' . $parentTable)
-                ->whereColumn("{$parentTable}.{$key}", "{$currentModel->getTable()}.{$key}")
-                ->crossJoin($aliased);
-        } else {
-            $parentTable = $currentModel->getTable();
-            $subQuery = $relatedModel->getConnection()->table($aliased);
+                ->whereColumn("{$parentTable}.{$key}", "{$currentModel->getTable()}.{$key}");
         }
 
         $parent->setTable($parentTable);
@@ -258,11 +270,28 @@ class RelationColumnExpressionCompiler
             return null;
         }
 
-        $key = self::compileViaExistenceQuery($parent, $relation, $relatedModel->getKeyName());
+        $value = self::compileViaExistenceQuery($parent, $relation, $field);
 
-        return $key instanceof CompiledExpression
-            ? $subQuery->whereRaw(SafeIdentifierEscaper::buildColumnReference($relatedModel->getKeyName(), $alias) . ' = ' . $key->sql, $key->bindings)
-            : null;
+        if (! $value instanceof CompiledExpression) {
+            return null;
+        }
+
+        if ($isLast) {
+            if (! $subQuery instanceof Builder) {
+                return $value;
+            }
+
+            $subQuery->selectRaw($value->sql, $value->bindings)->limit(1);
+
+            return new CompiledExpression('(' . $subQuery->toSql() . ')', $subQuery->getBindings());
+        }
+
+        $aliased = $relatedModel->getTable() . ' as ' . $alias;
+        $subQuery = $subQuery instanceof Builder
+            ? $subQuery->crossJoin($aliased)
+            : $relatedModel->getConnection()->table($aliased);
+
+        return $subQuery->whereRaw(SafeIdentifierEscaper::buildColumnReference($field, $alias) . ' = ' . $value->sql, $value->bindings);
     }
 
     /**
@@ -332,15 +361,44 @@ class RelationColumnExpressionCompiler
         // query wheres (non-ofMany constraints) live on $relation->getQuery().
         $subQuery->mergeConstraintsFrom($relation->getQuery());
 
+        if (! self::keepsOnlyReplayableState($relation)) {
+            return null;
+        }
+
         // mergeConstraintsFrom copies wheres only, so an ordered relation
         // (`->latest()`, `->orderByDesc(...)`) would otherwise resolve whichever
         // row the engine returns first. A one-of-many keeps its rule in the
         // aggregate join instead, so it has nothing to carry here.
         self::carryOrders($subQuery->getQuery(), $relation->getQuery()->getQuery());
 
-        self::requalifySelfRelationSelect($subQuery, $related->getTable(), $field);
+        // Applied here, not when the SQL is built: a scope that selects columns or sets its own
+        // limit would otherwise turn this into more than one value.
+        $query = $subQuery->applyScopes()->getQuery();
 
-        return new CompiledExpression('(' . $subQuery->toSql() . ')', $subQuery->getBindings());
+        if (! self::hasOnlyExpressibleQueryState($query, $related::class, 'global scope', mayJoin: true)) {
+            return null;
+        }
+
+        $query->bindings['select'] = [];
+        $query->columns = [new Expression($selectColumn)];
+        $query->limit(1);
+
+        self::requalifySelfRelation($query, $related->getTable(), $field);
+
+        return new CompiledExpression('(' . $query->toSql() . ')', $query->getBindings());
+    }
+
+    /**
+     * mergeConstraintsFrom() and carryOrders() replay wheres and ordering. A through relation
+     * joins its own middle table; any other join, and any offset, group or having, would be lost.
+     */
+    private static function keepsOnlyReplayableState(Relation $relation): bool
+    {
+        $query = $relation->getQuery()->getQuery();
+        $ownJoins = $relation instanceof HasOneThrough ? 1 : 0;
+
+        return count($query->joins ?? []) <= $ownJoins
+            && self::hasOnlyExpressibleQueryState($query, $relation::class, 'relation', mayJoin: true);
     }
 
     /**
@@ -349,34 +407,25 @@ class RelationColumnExpressionCompiler
      * `{table}.{field}`, which binds to the outer row in a correlated
      * scalar subquery. Point the SELECT at the alias instead.
      */
-    private static function requalifySelfRelationSelect(
-        EloquentBuilder $subQuery,
-        string $table,
-        string $field,
-    ): void {
-        $from = $subQuery->getQuery()->from;
-
-        if (! is_string($from)) {
+    private static function requalifySelfRelation(Builder $query, string $table, string $field): void
+    {
+        if (! is_string($query->from)) {
             return;
         }
 
-        if (! preg_match('/^' . preg_quote($table, '/') . '\s+as\s+(\S+)$/i', $from, $matches)) {
+        if (! preg_match('/^' . preg_quote($table, '/') . '\s+as\s+(\S+)$/i', $query->from, $matches)) {
             return;
         }
 
         $alias = $matches[1];
-        $subQuery->getQuery()->columns = [
+        $query->columns = [
             new Expression(
                 SafeIdentifierEscaper::escapeTableName($alias)
                 . '.'
                 . SafeIdentifierEscaper::escapeColumnName($field)
             ),
         ];
-        $subQuery->getQuery()->orders = self::requalifyOrders(
-            $subQuery->getQuery()->orders ?? [],
-            $table,
-            $alias,
-        );
+        $query->orders = self::requalifyOrders($query->orders ?? [], $table, $alias);
     }
 
     /**
@@ -395,6 +444,38 @@ class RelationColumnExpressionCompiler
         }
 
         return self::isOneOfMany($relation);
+    }
+
+    /**
+     * A plain to-one hop that has to be resolved to its row before the path goes on, or
+     * whose raw SQL only makes sense against the related table's own name.
+     */
+    private static function needsResolvedRow(Relation $relation, Builder $relationQuery, Builder $scopedQuery, bool $isLast, int $pathLength): bool
+    {
+        if ($pathLength === 1 || ! self::isSingleResultRelation($relation)) {
+            return false;
+        }
+
+        $isOrdered = ! empty($relationQuery->orders) || ! empty($scopedQuery->orders);
+
+        return ($isOrdered && ! $isLast && ! $relation instanceof BelongsTo)
+            || self::hasRawSql($relationQuery)
+            || self::hasRawSql($scopedQuery);
+    }
+
+    private static function hasRawSql(Builder $query): bool
+    {
+        foreach ([...$query->wheres ?? [], ...$query->orders ?? []] as $clause) {
+            if (strtolower((string) ($clause['type'] ?? '')) === 'raw' || ($clause['column'] ?? null) instanceof ExpressionContract) {
+                return true;
+            }
+
+            if (($clause['type'] ?? null) === 'Nested' && self::hasRawSql($clause['query'])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function isSingleResultRelation(Relation $relation): bool
@@ -421,74 +502,84 @@ class RelationColumnExpressionCompiler
      * which means answering with a row the relation never selects — refuse
      * instead, exactly as a to-many operand is refused.
      */
-    private static function hasOnlyExpressibleQueryState(Builder $query, string $subject, string $origin): bool
+    private static function hasOnlyExpressibleQueryState(Builder $query, string $subject, string $origin, bool $mayJoin = false): bool
     {
-        foreach (['joins', 'groups', 'havings', 'unions'] as $clause) {
-            if (! empty($query->{$clause})) {
-                Log::warning('DataLens: relationship operand carries query state that cannot be requalified', [
-                    'subject' => $subject,
-                    'origin' => $origin,
-                    'clause' => $clause,
-                ]);
+        $lost = array_filter(
+            [...($mayJoin ? [] : ['joins']), 'groups', 'havings', 'unions', 'offset'],
+            fn (string $clause): bool => ! empty($query->{$clause}),
+        );
 
-                return false;
+        if (self::ordersBySelectedAlias($query)) {
+            $lost[] = 'orders';
+        }
+
+        if ($lost === []) {
+            return true;
+        }
+
+        Log::warning('DataLens: relationship operand carries query state that cannot be replayed', [
+            'subject' => $subject,
+            'origin' => $origin,
+            'clause' => implode(', ', $lost),
+        ]);
+
+        return false;
+    }
+
+    /**
+     * The operand selects one column, so an order on a name the relation selected would point at nothing.
+     */
+    private static function ordersBySelectedAlias(Builder $query): bool
+    {
+        $aliases = [];
+
+        foreach ($query->columns ?? [] as $column) {
+            $sql = $column instanceof ExpressionContract ? $column->getValue($query->getGrammar()) : $column;
+
+            if (is_string($sql) && preg_match('/\bas\s+[`"\[]?(\w+)[`"\]]?\s*$/i', $sql, $matches) === 1) {
+                $aliases[] = $matches[1];
             }
         }
 
-        return true;
+        return collect($query->orders ?? [])->contains(fn (array $order): bool => in_array($order['column'] ?? null, $aliases, true));
     }
 
     /**
-     * A raw connection builder applies no global scopes, so soft deletes,
-     * tenant scoping and every other scope on the related model would vanish
-     * from the sub-query. Replay them from a scoped Eloquent query, requalified
-     * onto the alias.
+     * A raw connection builder applies no global scopes, so soft deletes, tenant scoping and
+     * every other scope on the related model would vanish from the sub-query. This is the
+     * scoped query to replay them from, without the scopes the relation removed.
      */
-    private static function applyModelScopes(Builder $subQuery, Model $relatedModel, string $alias): bool
+    private static function scopedQuery(Relation $relation, Model $relatedModel): Builder
     {
+        $query = $relatedModel->newQuery();
+
+        // A MorphTo has no related query to remove a scope from, so it keeps the calls for each target.
+        $relation instanceof MorphTo
+            ? $relation->replayMacros($query)
+            : $query->withoutGlobalScopes($relation->getQuery()->removedScopes());
+
         // applyScopes(), not newQuery() alone: newQuery() only *registers* the
         // global scopes on the Eloquent builder, and they are not folded into
         // the underlying query until it is compiled.
-        $scoped = $relatedModel->newQuery()->applyScopes()->getQuery();
-
-        if (! self::hasOnlyExpressibleQueryState($scoped, $relatedModel::class, 'global scope')) {
-            return false;
-        }
-
-        if ($scoped->wheres !== []) {
-            $subQuery->mergeWheres(
-                self::requalifyWheres($scoped->wheres, $relatedModel->getTable(), $alias),
-                $scoped->getRawBindings()['where'],
-            );
-        }
-
-        self::carryOrders($subQuery, $scoped, $relatedModel->getTable(), $alias);
-
-        return true;
+        return $query->applyScopes()->getQuery();
     }
 
     /**
-     * Copy wheres and ordering from the relation query onto the aliased
-     * subquery, rewriting `{related_table}.col` to `{alias}.col`. Obtained via
-     * noConstraints so parent-key equality from addConstraints is not present.
+     * Copy wheres and ordering onto the aliased subquery, rewriting `{table}.col` and
+     * `col` to `{alias}.col`. A relation query is obtained via noConstraints, so the
+     * parent-key equality from addConstraints is not present.
      */
-    private static function applyRelationConstraints(Builder $subQuery, Relation $relation, string $alias): void
+    private static function applyConstraints(Builder $subQuery, Builder $source, string $table, string $alias): void
     {
-        $relationBase = $relation->getQuery()->getQuery();
-        $table = $relation->getRelated()->getTable();
-        $wheres = $relationBase->wheres ?? [];
-
-        if ($wheres !== []) {
-            $subQuery->mergeWheres(
-                self::requalifyWheres($wheres, $table, $alias),
-                $relationBase->getRawBindings()['where'] ?? [],
-            );
+        if (! empty($source->wheres)) {
+            // Grouped, so an `or` in one hop cannot widen another hop or the correlation.
+            $subQuery->addNestedWhereQuery($subQuery->forNestedWhere()->mergeWheres(
+                self::requalifyWheres($source->wheres, $table, $alias),
+                $source->getRawBindings()['where'],
+            ));
         }
 
-        // Without this the sub-query is a bare `limit 1`, so an ordered
-        // relation resolves whichever row the engine happens to return first
-        // rather than the row Eloquent resolves for the same relation.
-        self::carryOrders($subQuery, $relationBase, $table, $alias);
+        self::carryOrders($subQuery, $source, $table, $alias);
     }
 
     private static function carryOrders(
@@ -534,7 +625,8 @@ class RelationColumnExpressionCompiler
     }
 
     /**
-     * Rewrite `{related_table}.col` to `{alias}.col` across a where list.
+     * Rewrite `{related_table}.col` and a bare `col` to `{alias}.col` across a where list.
+     * A bare name is ambiguous as soon as a second hop has a column of the same name.
      *
      * Closure constraints are stored by Laravel as `Nested` entries holding a
      * child Builder rather than a string, and the array form of whereColumn
@@ -548,10 +640,13 @@ class RelationColumnExpressionCompiler
      * `columns` array. Those need requalifying too, while genuinely literal
      * arrays — `whereIn`, `whereBetween` — must be left alone.
      *
+     * Inside a sub-query (`whereHas`) a bare name belongs to that query's own
+     * table, so only names with the related table in front are rewritten there.
+     *
      * @param  array<int, array<string, mixed>>  $wheres
      * @return array<int, array<string, mixed>>
      */
-    private static function requalifyWheres(array $wheres, string $table, string $alias): array
+    private static function requalifyWheres(array $wheres, string $table, string $alias, bool $ownsBareNames = true): array
     {
         $requalified = [];
 
@@ -562,20 +657,20 @@ class RelationColumnExpressionCompiler
             foreach ($where as $key => $value) {
                 if ($key === 'values') {
                     $copy[$key] = $type === 'betweenColumns' && is_array($value)
-                        ? self::requalifyIdentifiers($value, $table, $alias)
+                        ? self::requalifyIdentifiers($value, $table, $alias, $ownsBareNames)
                         : $value;
 
                     continue;
                 }
 
-                if ($key === 'columns' && is_array($value) && in_array($type, ['RowValues', 'Fulltext'], true)) {
-                    $copy[$key] = self::requalifyIdentifiers($value, $table, $alias);
+                if ($key === 'columns' && is_array($value) && in_array($type, ['RowValues', 'Fulltext', 'valueBetween'], true)) {
+                    $copy[$key] = self::requalifyIdentifiers($value, $table, $alias, $ownsBareNames);
 
                     continue;
                 }
 
                 if ($value instanceof Builder) {
-                    $value->wheres = self::requalifyWheres($value->wheres ?? [], $table, $alias);
+                    $value->wheres = self::requalifyWheres($value->wheres ?? [], $table, $alias, $ownsBareNames && $type === 'Nested');
                     $copy[$key] = $value;
 
                     continue;
@@ -583,14 +678,14 @@ class RelationColumnExpressionCompiler
 
                 if ($value instanceof EloquentBuilder) {
                     $base = $value->getQuery();
-                    $base->wheres = self::requalifyWheres($base->wheres ?? [], $table, $alias);
+                    $base->wheres = self::requalifyWheres($base->wheres ?? [], $table, $alias, $ownsBareNames && $type === 'Nested');
                     $copy[$key] = $value;
 
                     continue;
                 }
 
-                $copy[$key] = is_string($value)
-                    ? self::requalifyIdentifier($value, $table, $alias)
+                $copy[$key] = is_string($value) && in_array($key, ['column', 'first', 'second'], true)
+                    ? self::requalifyIdentifier($value, $table, $alias, $ownsBareNames)
                     : $value;
             }
 
@@ -604,20 +699,24 @@ class RelationColumnExpressionCompiler
      * @param  array<int|string, mixed>  $identifiers
      * @return array<int|string, mixed>
      */
-    private static function requalifyIdentifiers(array $identifiers, string $table, string $alias): array
+    private static function requalifyIdentifiers(array $identifiers, string $table, string $alias, bool $ownsBareNames): array
     {
         return array_map(
             fn (mixed $identifier): mixed => is_string($identifier)
-                ? self::requalifyIdentifier($identifier, $table, $alias)
+                ? self::requalifyIdentifier($identifier, $table, $alias, $ownsBareNames)
                 : $identifier,
             $identifiers,
         );
     }
 
-    private static function requalifyIdentifier(string $identifier, string $table, string $alias): string
+    private static function requalifyIdentifier(string $identifier, string $table, string $alias, bool $ownsBareNames = true): string
     {
-        return str_starts_with($identifier, $table . '.')
-            ? $alias . '.' . Str::afterLast($identifier, '.')
+        if (str_starts_with($identifier, $table . '.')) {
+            return $alias . '.' . Str::after($identifier, $table . '.');
+        }
+
+        return $ownsBareNames && ! str_contains(Str::before($identifier, '->'), '.')
+            ? $alias . '.' . $identifier
             : $identifier;
     }
 
@@ -638,7 +737,7 @@ class RelationColumnExpressionCompiler
             }
 
             $subQuery
-                ->whereColumn("{$alias}." . (new $morphTarget)->getKeyName(), "{$outerTable}.{$relation->getForeignKeyName()}")
+                ->whereColumn("{$alias}." . ($relation->getOwnerKeyName() ?? (new $morphTarget)->getKeyName()), "{$outerTable}.{$relation->getForeignKeyName()}")
                 ->where("{$outerTable}.{$relation->getMorphType()}", (new $morphTarget)->getMorphClass());
 
             return;
@@ -680,7 +779,7 @@ class RelationColumnExpressionCompiler
 
             $subQuery->join($aliased, function (JoinClause $join) use ($alias, $previousAlias, $relation, $morphTarget): void {
                 $join
-                    ->on("{$alias}." . (new $morphTarget)->getKeyName(), '=', "{$previousAlias}.{$relation->getForeignKeyName()}")
+                    ->on("{$alias}." . ($relation->getOwnerKeyName() ?? (new $morphTarget)->getKeyName()), '=', "{$previousAlias}.{$relation->getForeignKeyName()}")
                     ->where("{$previousAlias}.{$relation->getMorphType()}", (new $morphTarget)->getMorphClass());
             });
 

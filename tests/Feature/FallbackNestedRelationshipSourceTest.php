@@ -194,10 +194,12 @@ it('keeps bindings in order around a nested one-of-many source', function (): vo
     $contact = NestedFallbackContact::query()->where('name', 'First B')->first();
 
     $report = nestedFallbackReport([
-        ['type' => 'column', 'field' => 'phone'],
+        nestedSource('owner.latestScopedOrder', 'status'),
         nestedSource('owner.featuredPost', 'title'),
         ['type' => 'literal', 'literal' => 'last resort'],
     ]);
+
+    Order::query()->update(['status' => 'pending']);
 
     expect(nestedFallbackValue($report, $contact->id))->toBe('Featured B');
 });

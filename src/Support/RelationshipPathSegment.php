@@ -116,7 +116,7 @@ class RelationshipPathSegment
     }
 
     /**
-     * The whole path in words: "tenancy → unit".
+     * The whole path in words: "customer → company".
      */
     public static function describe(?string $path): string
     {
@@ -124,7 +124,7 @@ class RelationshipPathSegment
     }
 
     /**
-     * The first level with a count of the levels after it: "tenancy (+1)".
+     * The first level with a count of the levels after it: "customer (+1)".
      */
     public static function shortLabel(?string $path): string
     {
