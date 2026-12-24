@@ -32,9 +32,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **A custom field read through a relationship in a fallback column comes from the right record.** It ignored one-of-many rules, ordering, conditions and soft deletes on the way there.
 
-- **Relations with their own conditions or order work inside a longer path.** One such as `hasOne()->latest('id')` made the report fail, or gave a later record's value. An offset, an extra join, raw SQL, scopes a relation removes (`withTrashed()`, `withoutGlobalScope()`), a custom owner key on `morphTo()`, and the relation's order before its model's are now followed too.
+- **Relations with their own conditions or order work inside a longer path.** One such as `hasOne()->latest('id')` made the report fail, or gave a later record's value. An offset, an extra join, raw SQL, scopes a relation removes (`withTrashed()`, `withoutGlobalScope()`), a custom owner key on `morphTo()`, and the relation's order before its model's are now followed too. Calculated columns follow the same rules, so one through a `withTrashed()` relation now uses the deleted record's value, as a normal column does, where it was blank.
 
 - **An extra join or offset on a one-of-many or has-one-through relation is no longer ignored.** Such a source could show a record the relation leaves out. A relation with a `having` or a union can't be read this way, and neither can a `morphTo()` target whose scopes add a join, a group or an offset. The fallback window refuses those, and a saved one shows a blank.
+
+- **A relation whose key column doesn't exist no longer breaks the whole report.** A fallback source through one, such as a `belongsTo()` on a column the table never got, made the report page fail. The fallback window now refuses it, and a saved one shows a blank.
 
 - **The type of a custom field column resolves from a model class name.** It threw a `TypeError`.
 
