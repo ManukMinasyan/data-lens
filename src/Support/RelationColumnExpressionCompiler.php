@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Padmission\DataLens\Support;
 
+use Closure;
 use Illuminate\Contracts\Database\Query\Expression as ExpressionContract;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\Model;
@@ -394,8 +395,9 @@ class RelationColumnExpressionCompiler
 
     /**
      * The existence query already has the joins the relation type adds itself: a one-of-many's
-     * aggregate, and every table a through relation crosses. Those come first and in the same
-     * order in both queries, but the existence query may give a table another alias.
+     * aggregate, and every table a through relation crosses. The relation query starts with those
+     * tables, but where the existence query puts them and which alias it gives them depends on
+     * the Laravel version.
      */
     private static function carryJoins(Builder $target, Builder $source, Relation $relation): void
     {
@@ -403,13 +405,13 @@ class RelationColumnExpressionCompiler
         $ownBindings = 0;
 
         if ($relation instanceof HasOneThrough) {
-            foreach ($target->joins ?? [] as $index => $ownJoin) {
-                if (! isset($joins[$index]) || self::joinedTable($joins[$index]) !== self::joinedTable($ownJoin)) {
-                    break;
-                }
+            self::joinThroughTablesFirst($target);
 
-                $ownBindings += count($joins[$index]->getBindings());
-                unset($joins[$index]);
+            $ownTables = array_filter(array_map(self::joinedTable(...), $target->joins ?? []));
+
+            while ($joins !== [] && ($index = array_search(self::joinedTable($joins[0]), $ownTables, true)) !== false) {
+                $ownBindings += count(array_shift($joins)->getBindings());
+                unset($ownTables[$index]);
             }
         }
 
@@ -417,8 +419,28 @@ class RelationColumnExpressionCompiler
             return;
         }
 
-        $target->joins = [...$target->joins ?? [], ...array_values($joins)];
+        $target->joins = [...$target->joins ?? [], ...$joins];
         $target->addBinding(array_slice($source->getRawBindings()['join'], $ownBindings), 'join');
+    }
+
+    /**
+     * Laravel 12 joins a one-of-many's aggregate before the through table its condition names,
+     * which no database accepts.
+     */
+    private static function joinThroughTablesFirst(Builder $query): void
+    {
+        [$tables, $aggregates] = collect($query->joins ?? [])->partition(fn (JoinClause $join): bool => self::joinedTable($join) !== null);
+
+        if ($aggregates->isEmpty() || $aggregates->keys()->first() > $tables->keys()->last()) {
+            return;
+        }
+
+        $bindings = $query->getRawBindings()['join'];
+        $tableBindings = $tables->sum(fn (JoinClause $join): int => count($join->getBindings()));
+        $aggregateBindings = count($bindings) - $tableBindings;
+
+        $query->joins = [...$tables, ...$aggregates];
+        $query->setBindings([...array_slice($bindings, $aggregateBindings), ...array_slice($bindings, 0, $aggregateBindings)], 'join');
     }
 
     private static function joinedTable(JoinClause $join): ?string
@@ -598,7 +620,8 @@ class RelationColumnExpressionCompiler
 
         // A MorphTo keeps some calls, such as withTrashed(), to repeat for each target.
         if ($relation instanceof MorphTo) {
-            $relation->replayMacros($query);
+            // The method is protected before Laravel 13, where calling it from here does nothing.
+            Closure::bind(fn (MorphTo $morphTo): EloquentBuilder => $morphTo->replayMacros($query), null, MorphTo::class)($relation);
         }
 
         $query->withoutGlobalScopes($relation->getQuery()->removedScopes());

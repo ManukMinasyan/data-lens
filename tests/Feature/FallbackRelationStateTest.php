@@ -34,7 +34,7 @@ class RelationStateTwoTablesThrough extends HasOneThrough
     {
         ($query ?? $this->query)
             ->join('posts', 'posts.id', '=', $this->getQualifiedFarKeyName())
-            ->join('users', 'users.id', '=', 'posts.user_id');
+            ->join('users', fn (JoinClause $join) => $join->on('users.id', '=', 'posts.user_id')->where('users.email', '<>', 'nobody@example.test'));
     }
 }
 
@@ -53,6 +53,11 @@ class RelationStateUser extends User
             ->join('contacts as parents', fn (JoinClause $join) => $join->on('parents.id', '=', 'contacts.parent_id')->where('parents.name', 'Root B'))
             ->orderByDesc('contacts.id')
             ->select('contacts.*');
+    }
+
+    public function latestThroughOwnTableContact(): HasOneThrough
+    {
+        return $this->hasOneThrough(RelationStateContact::class, self::class, 'id', 'user_id')->latestOfMany();
     }
 
     public function newestContact(): HasOne
@@ -272,6 +277,21 @@ class RelationStateCountry extends Country
             ->orderByDesc('contacts.id');
     }
 
+    public function latestJoinedContact(): HasOneThrough
+    {
+        return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'country_id', 'user_id')
+            ->ofMany(['id' => 'max'], fn (Builder $query) => $query->where('contacts.phone', '2'))
+            ->join('users as authors', fn (JoinClause $join) => $join->on('authors.id', '=', 'contacts.user_id')->where('authors.name', 'User B'));
+    }
+
+    public function latestDeepContact(): HasOneThrough
+    {
+        $contact = new RelationStateContact;
+
+        return (new RelationStateTwoTablesThrough($contact->newQuery(), $this, new RelationStateUser, 'country_id', 'parent_id', 'id', 'id'))
+            ->ofMany(['id' => 'max'], fn (Builder $query) => $query->where('contacts.phone', '2'), 'latestDeep');
+    }
+
     public function joinedDeepContact(): HasOneThrough
     {
         return $this->deepContact()
@@ -392,6 +412,11 @@ it('reads the row Eloquent resolves through more than one table', function (stri
     'with extra joins' => [RelationStateCountry::class, 'joinedDeepContact'],
     'with extra joins, last' => [RelationStateUser::class, 'home.joinedDeepContact'],
     'through the table the relation starts from' => [RelationStateUser::class, 'throughOwnTableContact'],
+    'latest of many' => [RelationStateCountry::class, 'latestDeepContact'],
+    'latest of many, last' => [RelationStateContact::class, 'owner.home.latestDeepContact'],
+    'latest of many with an extra join' => [RelationStateCountry::class, 'latestJoinedContact'],
+    'latest of many with an extra join, then on' => [RelationStateUser::class, 'home.latestJoinedContact.owner'],
+    'latest of many through the table the relation starts from' => [RelationStateUser::class, 'latestThroughOwnTableContact'],
 ]);
 
 it('finds nothing past the one row of a one-of-many', function (): void {
