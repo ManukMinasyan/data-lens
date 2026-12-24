@@ -25,6 +25,17 @@ Administrators build dynamic custom reports — columns from any model or relati
   Get started
   :::
 
+#default
+  :::u-color-mode-image
+  ---
+  alt: A Data Lens report in a Filament panel, with a monthly revenue chart, an orders by status chart and a table of orders
+  class: w-full rounded-xl shadow-2xl ring ring-default
+  dark: /images/report-dark.webp
+  height: 980
+  light: /images/report-light.webp
+  width: 1440
+  ---
+  :::
 ::
 
 ::u-page-section
