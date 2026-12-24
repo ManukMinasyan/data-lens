@@ -393,19 +393,37 @@ class RelationColumnExpressionCompiler
     }
 
     /**
-     * The existence query already has the joins the relation type adds itself: a through
-     * relation's first join, and a one-of-many's aggregate.
+     * The existence query already has the joins the relation type adds itself: a one-of-many's
+     * aggregate, and every table a through relation crosses. Those come first and in the same
+     * order in both queries, but the existence query may give a table another alias.
      */
     private static function carryJoins(Builder $target, Builder $source, Relation $relation): void
     {
-        $joins = array_slice($source->joins ?? [], $relation instanceof HasOneThrough ? 1 : 0);
+        $joins = $source->joins ?? [];
+        $ownBindings = 0;
+
+        if ($relation instanceof HasOneThrough) {
+            foreach ($target->joins ?? [] as $index => $ownJoin) {
+                if (! isset($joins[$index]) || self::joinedTable($joins[$index]) !== self::joinedTable($ownJoin)) {
+                    break;
+                }
+
+                $ownBindings += count($joins[$index]->getBindings());
+                unset($joins[$index]);
+            }
+        }
 
         if ($joins === []) {
             return;
         }
 
-        $target->joins = [...$target->joins ?? [], ...$joins];
-        $target->addBinding($source->getRawBindings()['join'], 'join');
+        $target->joins = [...$target->joins ?? [], ...array_values($joins)];
+        $target->addBinding(array_slice($source->getRawBindings()['join'], $ownBindings), 'join');
+    }
+
+    private static function joinedTable(JoinClause $join): ?string
+    {
+        return is_string($join->table) ? Str::before(strtolower($join->table), ' as ') : null;
     }
 
     /**

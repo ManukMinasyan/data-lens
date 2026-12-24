@@ -25,9 +25,35 @@ use Relaticle\CustomFields\Models\CustomField;
 use Relaticle\CustomFields\Models\CustomFieldSection;
 use Relaticle\CustomFields\Models\CustomFieldValue;
 
+/**
+ * Reaches its related table through posts and then users, as packages for deeper through relations do.
+ */
+class RelationStateTwoTablesThrough extends HasOneThrough
+{
+    protected function performJoin(?Builder $query = null): void
+    {
+        ($query ?? $this->query)
+            ->join('posts', 'posts.id', '=', $this->getQualifiedFarKeyName())
+            ->join('users', 'users.id', '=', 'posts.user_id');
+    }
+}
+
 class RelationStateUser extends User
 {
     protected $table = 'users';
+
+    public function home(): BelongsTo
+    {
+        return $this->belongsTo(RelationStateCountry::class, 'country_id');
+    }
+
+    public function throughOwnTableContact(): HasOneThrough
+    {
+        return $this->hasOneThrough(RelationStateContact::class, self::class, 'id', 'user_id')
+            ->join('contacts as parents', fn (JoinClause $join) => $join->on('parents.id', '=', 'contacts.parent_id')->where('parents.name', 'Root B'))
+            ->orderByDesc('contacts.id')
+            ->select('contacts.*');
+    }
 
     public function newestContact(): HasOne
     {
@@ -238,6 +264,23 @@ class RelationStateCountry extends Country
 {
     protected $table = 'countries';
 
+    public function deepContact(): HasOneThrough
+    {
+        $contact = new RelationStateContact;
+
+        return (new RelationStateTwoTablesThrough($contact->newQuery(), $this, new RelationStateUser, 'country_id', 'parent_id', 'id', 'id'))
+            ->orderByDesc('contacts.id');
+    }
+
+    public function joinedDeepContact(): HasOneThrough
+    {
+        return $this->deepContact()
+            ->join('users as authors', fn (JoinClause $join) => $join->on('authors.id', '=', 'posts.user_id')->where('authors.name', 'User B'))
+            ->joinSub(DB::table('contacts')->select('id')->where('phone', '2'), 'chosen', 'chosen.id', '=', 'contacts.id')
+            ->where('contacts.name', '<>', 'nobody')
+            ->select('contacts.*');
+    }
+
     public function joinedContact(): HasOneThrough
     {
         return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'country_id', 'user_id')
@@ -329,6 +372,27 @@ it('reads the row Eloquent resolves through a has-one-through with an extra join
 
     expectSameRowsAsEloquent(RelationStateCountry::class, 'joinedContact', 'name');
 });
+
+it('reads the row Eloquent resolves through more than one table', function (string $model, string $path): void {
+    seedRelationState();
+
+    foreach (RelationStateUser::all() as $user) {
+        $post = Post::create(['title' => 'Post', 'content' => 'Body', 'user_id' => $user->id]);
+
+        foreach (['1', '2', '3'] as $phone) {
+            RelationStateContact::create(['name' => "{$user->name} {$phone}", 'phone' => $phone, 'user_id' => $user->id, 'parent_id' => $post->id]);
+        }
+    }
+
+    expectSameRowsAsEloquent($model, $path, 'name');
+})->with([
+    'alone' => [RelationStateCountry::class, 'deepContact'],
+    'last' => [RelationStateContact::class, 'owner.home.deepContact'],
+    'first, then on' => [RelationStateCountry::class, 'deepContact.owner'],
+    'with extra joins' => [RelationStateCountry::class, 'joinedDeepContact'],
+    'with extra joins, last' => [RelationStateUser::class, 'home.joinedDeepContact'],
+    'through the table the relation starts from' => [RelationStateUser::class, 'throughOwnTableContact'],
+]);
 
 it('finds nothing past the one row of a one-of-many', function (): void {
     seedRelationState();
