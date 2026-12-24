@@ -149,6 +149,14 @@ class ReportDefinitionValidator
             throw $this->error('fallback_column_invalid', ['label' => $label]);
         }
 
+        // Only the sources are checked against the list, so the column's own name must not read anything itself.
+        if (filled($column->alias?->alias)
+            || preg_match('/^[a-z_]\w*$/iD', $column->field) !== 1
+            || ModelService::isCustomField($column->field)
+            || $this->isModelAttribute($allowlist->model(), FallbackColumnNaming::alias($column))) {
+            throw $this->error('fallback_name_invalid', ['label' => $label]);
+        }
+
         $usable = 0;
 
         foreach ($column->fallback->sources as $source) {
@@ -185,6 +193,26 @@ class ReportDefinitionValidator
         if ($relationship !== '' && ! ModelService::isToOnePath($allowlist->model(), $relationship)) {
             throw $this->error('fallback_source_to_many', ['label' => $label, 'source' => $this->nameOfSource($source)]);
         }
+
+        $model = $relationship === ''
+            ? $allowlist->model()
+            : ModelService::getClassFromRelationship($allowlist->model(), $relationship);
+
+        if ($model === null || ! FallbackExpressionCompiler::canDisplaySource($model, (string) $source->field)) {
+            throw $this->error('fallback_source_unreadable', ['label' => $label, 'source' => $this->nameOfSource($source)]);
+        }
+    }
+
+    private function isModelAttribute(string $dataModel, string $name): bool
+    {
+        $model = app($dataModel);
+
+        return ModelService::isStoredColumn($model, $name)
+            || $model->hasGetMutator($name)
+            || $model->hasAttributeMutator($name)
+            || $model->hasCast($name)
+            || $model->relationResolver($dataModel, $name) !== null
+            || method_exists($model, $name);
     }
 
     private function nameOfSource(FallbackSourceData $source): string
@@ -240,12 +268,14 @@ class ReportDefinitionValidator
             }
 
             if ($column->fallback instanceof FallbackDefinition) {
+                $unresolvable = FallbackExpressionCompiler::unresolvableSources($column->fallback, app($definition->dataModel));
+
                 foreach ($column->fallback->sources as $source) {
                     if ($source->isLiteral() || $source->field === null || $source->field === '') {
                         continue;
                     }
 
-                    if (ModelService::isVirtualColumn($source->field) && ! $this->isOwnVirtualColumn($definition->dataModel, $source)) {
+                    if (ModelService::isVirtualColumn($source->field) && in_array($source, $unresolvable, true)) {
                         throw $this->error('fallback_source_unreadable', ['label' => $this->labelOf($column), 'source' => $this->nameOfSource($source)]);
                     }
 
@@ -286,12 +316,6 @@ class ReportDefinitionValidator
                 throw $this->error('column_missing', ['label' => $this->labelOf($column)]);
             }
         }
-    }
-
-    private function isOwnVirtualColumn(string $dataModel, FallbackSourceData $source): bool
-    {
-        return blank($source->relationship)
-            && array_key_exists(ModelService::getVirtualColumnKey((string) $source->field), ModelService::getVirtualColumnDefinitions($dataModel));
     }
 
     private function assertFiltersListed(ReportDefinition $definition, FilterAllowlist $allowlist): void
@@ -440,7 +464,7 @@ class ReportDefinitionValidator
                 throw $this->error('summary_failed', ['name' => $summary->name]);
             }
 
-            $this->assertSummaryPathsAllowed($definition->dataModel, $summary);
+            $this->assertSummaryPathsAllowed($definition, $summary);
 
             if ($summary->id !== null && in_array($summary->id, $unchanged, true)) {
                 continue;
@@ -536,8 +560,10 @@ class ReportDefinitionValidator
         return array_map(fn (mixed $item): mixed => is_array($item) ? $this->sortedByKey($item) : $item, $value);
     }
 
-    private function assertSummaryPathsAllowed(string $dataModel, SummaryDefinition $summary): void
+    private function assertSummaryPathsAllowed(ReportDefinition $definition, SummaryDefinition $summary): void
     {
+        $dataModel = $definition->dataModel;
+
         foreach ($summary->fieldPaths() as $path) {
             $field = trim($path['field']);
             if ($field === '') {
@@ -546,6 +572,11 @@ class ReportDefinitionValidator
 
             if (ModelService::fieldReachesDataLensModel($dataModel, $field, $path['relationship'])) {
                 throw $this->error('summary_field_not_allowed', ['name' => $summary->name, 'field' => $this->humanize($field)]);
+            }
+
+            // A fallback column is not on the model, so the model's own column lists cannot name it.
+            if (blank($path['relationship']) && $this->isFallbackName($definition, $field)) {
+                continue;
             }
 
             // Enforce excluded columns/relationships and block arbitrary non-relation model methods
@@ -580,6 +611,12 @@ class ReportDefinitionValidator
                 }
             }
         }
+    }
+
+    private function isFallbackName(ReportDefinition $definition, string $field): bool
+    {
+        return collect($definition->columns)->contains(fn (ColumnData $column): bool => $this->isFallback($column) && FallbackColumnNaming::alias($column) === $field)
+            && ! $this->isModelAttribute($definition->dataModel, $field);
     }
 
     private function unsavedReport(ReportDefinition $definition, string $globalLogic): CustomReport

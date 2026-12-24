@@ -670,14 +670,19 @@ class ModelService
 
         // The schema decides whether getAttribute() reads a column; the allowlist only decides access.
         // Exact spelling: getAttribute() matches the key case-sensitively, then falls back to the method.
-        $connection = DataLens::resolvedConnectionName($instance);
+        return ! self::isStoredColumn($instance, $field);
+    }
+
+    public static function isStoredColumn(Model $model, string $field): bool
+    {
+        $connection = DataLens::resolvedConnectionName($model);
         $columns = CacheManager::remember(
             CacheManager::TYPE_MODEL_FIELDS,
-            'schema-columns:' . $connection . ':' . $instance->getTable(),
-            fn (): array => Schema::connection($connection)->getColumnListing($instance->getTable()),
+            'schema-columns:' . $connection . ':' . $model->getTable(),
+            fn (): array => Schema::connection($connection)->getColumnListing($model->getTable()),
         );
 
-        return ! in_array($field, $columns, true);
+        return in_array($field, $columns, true);
     }
 
     public static function getModelFields(Model | string $model): array
