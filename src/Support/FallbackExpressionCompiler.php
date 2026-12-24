@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Padmission\DataLens\Support;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Log;
 use Padmission\DataLens\Data\FallbackDefinition;
 use Padmission\DataLens\Data\FallbackSourceData;
 use Padmission\DataLens\Enums\ColumnType;
 use Padmission\DataLens\Services\ModelService;
 use Padmission\DataLens\Services\SafeIdentifierEscaper;
+use Throwable;
 
 /**
  * Compiles an ordered source list into a COALESCE expression.
@@ -106,11 +108,11 @@ class FallbackExpressionCompiler
         }
 
         if ($source->isCustomField()) {
-            if ($source->relationship !== null && $source->relationship !== '' && ! ModelService::isRelationshipAllowed($baseModel, $source->relationship)) {
-                return null;
-            }
+            return self::compileCustomField($source, $baseModel);
+        }
 
-            return CustomFieldExpressionCompiler::compile($baseModel, $source->field, $source->relationship);
+        if (ModelService::isVirtualColumn($source->field)) {
+            return self::compileVirtualColumn($source, $baseModel);
         }
 
         if ($source->relationship !== null && $source->relationship !== '') {
@@ -124,6 +126,55 @@ class FallbackExpressionCompiler
         return new CompiledExpression(
             SafeIdentifierEscaper::buildColumnReference($source->field, $baseModel->getTable()),
         );
+    }
+
+    private static function compileCustomField(FallbackSourceData $source, Model $baseModel): ?CompiledExpression
+    {
+        if ($source->relationship === null || $source->relationship === '') {
+            return CustomFieldExpressionCompiler::compile($baseModel, (string) $source->field);
+        }
+
+        if (! ModelService::isRelationshipAllowed($baseModel, $source->relationship)) {
+            return null;
+        }
+
+        if (! ModelService::isToOnePath($baseModel, $source->relationship)) {
+            return CustomFieldExpressionCompiler::compile($baseModel, (string) $source->field, $source->relationship);
+        }
+
+        // Reads the value of the row the path resolves, so a one-of-many or ordered relation
+        // picks the same record for a custom field as for an ordinary one.
+        $ownerKey = RelationColumnExpressionCompiler::compileKey($baseModel, $source->relationship);
+
+        return $ownerKey instanceof CompiledExpression
+            ? CustomFieldExpressionCompiler::compile($baseModel, (string) $source->field, $source->relationship, $ownerKey)
+            : null;
+    }
+
+    /**
+     * A virtual column's SQL is written against the report's own table, and nothing makes a
+     * host's expression safe to point at a related table's alias, so only the report's own
+     * virtual columns compile.
+     */
+    private static function compileVirtualColumn(FallbackSourceData $source, Model $baseModel): ?CompiledExpression
+    {
+        if ($source->relationship !== null && $source->relationship !== '') {
+            return null;
+        }
+
+        try {
+            $definition = ModelService::getVirtualColumnDefinitions($baseModel::class)[ModelService::getVirtualColumnKey((string) $source->field)] ?? null;
+            $sql = trim((string) $definition?->toSql($baseModel->getTable()));
+        } catch (Throwable $e) {
+            Log::warning('DataLens: could not compile virtual column fallback source', [
+                'field' => $source->field,
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
+        }
+
+        return $sql === '' ? null : new CompiledExpression("({$sql})");
     }
 
     /**

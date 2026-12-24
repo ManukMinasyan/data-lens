@@ -472,6 +472,27 @@ class ModelService
         return true;
     }
 
+    public static function isToOnePath(Model | string $model, string $relationship): bool
+    {
+        $walk = self::walkRelationPath(self::ensureModelInstance($model), $relationship, skipCollectionIndexes: false);
+
+        if (! $walk['complete'] || $walk['refused'] || $walk['steps'] === []) {
+            return false;
+        }
+
+        foreach ($walk['steps'] as [$relation]) {
+            // MorphTo is a BelongsTo.
+            if (! $relation instanceof BelongsTo
+                && ! $relation instanceof HasOne
+                && ! $relation instanceof MorphOne
+                && ! $relation instanceof HasOneThrough) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public static function isDataLensModel(string $modelClass): bool
     {
         $configured = [

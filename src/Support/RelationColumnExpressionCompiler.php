@@ -36,22 +36,27 @@ use Throwable;
  * silently is how a report ends up quietly wrong. Aggregating over a to-many
  * relation is a separate source type.
  *
- * One-of-many and HasOneThrough first hops go through Laravel's
+ * One-of-many and HasOneThrough hops go through Laravel's
  * getRelationExistenceQuery() + mergeConstraintsFrom() so ofMany aggregate
- * joins and relation-query wheres travel with the operand. Plain to-one hops
+ * joins and relation-query wheres travel with the operand. Alone, that query
+ * reads the field itself. Inside a longer path it reads only the key of the
+ * row the relation resolves, and the related table joins the path on that key,
+ * so the "which row" rule stays Laravel's at every depth. Plain to-one hops
  * (including nested / morph-branch / self-referential) use an aliased join
  * path and merge the related model's global scopes plus the relation query's
  * own wheres and ordering onto that alias.
  *
  * The aliased path rebuilds a relation by hand, so it can only honour query
  * state it knows how to requalify. Anything else it would silently drop —
- * a one-of-many aggregate at a nested hop, a relation-defined join, a group
- * or having — makes the operand degrade to NULL instead. Answering with a row
- * the relation excludes is the failure this whole class exists to avoid.
+ * a relation-defined join, a group or having — makes the operand degrade to
+ * NULL instead. Answering with a row the relation excludes is the failure this
+ * whole class exists to avoid.
  */
 class RelationColumnExpressionCompiler
 {
     private const string ALIAS_PREFIX = 'dl_fb_';
+
+    private const string BASE_ALIAS = 'dl_fb_base';
 
     public static function compile(Model $baseModel, string $relationship, string $field): ?CompiledExpression
     {
@@ -59,6 +64,20 @@ class RelationColumnExpressionCompiler
             return null;
         }
 
+        return self::attempt($baseModel, $relationship, $field);
+    }
+
+    /**
+     * The key of the related row the path resolves. Internal to query building, so the
+     * field exclusions that guard a displayed column do not apply to it.
+     */
+    public static function compileKey(Model $baseModel, string $relationship): ?CompiledExpression
+    {
+        return $relationship === '' ? null : self::attempt($baseModel, $relationship, null);
+    }
+
+    private static function attempt(Model $baseModel, string $relationship, ?string $field): ?CompiledExpression
+    {
         try {
             return self::build($baseModel, $relationship, $field);
         } catch (Throwable $e) {
@@ -72,7 +91,7 @@ class RelationColumnExpressionCompiler
         }
     }
 
-    private static function build(Model $baseModel, string $relationship, string $field): ?CompiledExpression
+    private static function build(Model $baseModel, string $relationship, ?string $field): ?CompiledExpression
     {
         if (! ModelService::isRelationshipAllowed($baseModel, $relationship)) {
             return null;
@@ -90,19 +109,17 @@ class RelationColumnExpressionCompiler
             [$segment, $morphTarget] = $segments[0];
 
             if ($morphTarget === null) {
-                // Built on the reporting connection: a one-of-many relation creates its aggregate
-                // subquery when it is defined, on the connection its related model inherits.
-                $resolvedBase = $baseModel->newInstance();
-                $resolvedBase->setConnection(DataLens::resolveConnectionFor($baseModel));
-
+                $resolvedBase = self::onReportingConnection($baseModel);
                 $relation = ModelService::resolveRelation($resolvedBase, $segment);
 
-                if ($relation instanceof Relation && self::usesExistenceQuery($relation)) {
-                    if (! ModelService::isFieldAllowed($relation->getRelated(), $field)) {
-                        return null;
-                    }
+                // A one-of-many over its own table joins its aggregate to the outer row instead of
+                // the related one, so it takes the aliased path below.
+                if ($relation instanceof Relation
+                    && self::usesExistenceQuery($relation)
+                    && (! self::isOneOfMany($relation) || ! self::readsTable($relation, $baseModel->getTable()))) {
+                    $field = self::readableField($relation->getRelated(), $field);
 
-                    return self::compileViaExistenceQuery($resolvedBase, $relation, $field);
+                    return $field === null ? null : self::compileViaExistenceQuery($resolvedBase, $relation, $field);
                 }
             }
         }
@@ -113,7 +130,7 @@ class RelationColumnExpressionCompiler
     /**
      * @param  array<int, array{0: string, 1: ?string}>  $segments
      */
-    private static function compileViaAliasedJoins(Model $baseModel, array $segments, string $field): ?CompiledExpression
+    private static function compileViaAliasedJoins(Model $baseModel, array $segments, ?string $field): ?CompiledExpression
     {
         $currentModel = $baseModel;
         $subQuery = null;
@@ -126,7 +143,9 @@ class RelationColumnExpressionCompiler
                 return null;
             }
 
-            if (! self::isExpressibleOnAlias($relation, $segment)) {
+            $usesExistenceQuery = self::usesExistenceQuery($relation);
+
+            if (! $usesExistenceQuery && ! self::hasOnlyExpressibleQueryState($relation->getQuery()->getQuery(), $segment, 'relation')) {
                 return null;
             }
 
@@ -145,6 +164,20 @@ class RelationColumnExpressionCompiler
             $previousAlias = $alias;
             $alias = self::ALIAS_PREFIX . $index;
             $aliased = $relatedModel->getTable() . ' as ' . $alias;
+
+            if ($usesExistenceQuery) {
+                $subQuery = self::joinResolvedRow($subQuery, $currentModel, $relation, $segment, $previousAlias, $relatedModel, $alias);
+
+                if (! $subQuery instanceof Builder) {
+                    return null;
+                }
+
+                // The existence query already applied the related model's scopes and the
+                // relation's own constraints when it picked the row.
+                $currentModel = $relatedModel;
+
+                continue;
+            }
 
             if ($index === 0) {
                 $subQuery = $relatedModel->getConnection()->table($aliased);
@@ -165,7 +198,9 @@ class RelationColumnExpressionCompiler
             $currentModel = $relatedModel;
         }
 
-        if (! $subQuery instanceof Builder || ! ModelService::isFieldAllowed($currentModel, $field)) {
+        $field = self::readableField($currentModel, $field);
+
+        if (! $subQuery instanceof Builder || $field === null) {
             return null;
         }
 
@@ -174,6 +209,87 @@ class RelationColumnExpressionCompiler
             ->limit(1);
 
         return new CompiledExpression('(' . $subQuery->toSql() . ')', $subQuery->getBindings());
+    }
+
+    /**
+     * Join the related table on the key of the one row the relation resolves for the
+     * previous hop. The key comes from a correlated existence query whose parent is the
+     * previous hop's alias.
+     */
+    private static function joinResolvedRow(
+        ?Builder $subQuery,
+        Model $currentModel,
+        Relation $relation,
+        string $segment,
+        string $previousAlias,
+        Model $relatedModel,
+        string $alias,
+    ): ?Builder {
+        $parent = self::onReportingConnection($currentModel);
+        $aliased = $relatedModel->getTable() . ' as ' . $alias;
+
+        if ($subQuery instanceof Builder) {
+            $parentTable = $previousAlias;
+            $subQuery->crossJoin($aliased);
+        } elseif (self::readsTable($relation, $currentModel->getTable())) {
+            // Inside the existence query the relation's own table would hide the outer row of
+            // the same name, so the outer row is read again under an alias.
+            $parentTable = self::BASE_ALIAS;
+            $key = $currentModel->getKeyName();
+            $subQuery = $relatedModel->getConnection()
+                ->table($currentModel->getTable() . ' as ' . $parentTable)
+                ->whereColumn("{$parentTable}.{$key}", "{$currentModel->getTable()}.{$key}")
+                ->crossJoin($aliased);
+        } else {
+            $parentTable = $currentModel->getTable();
+            $subQuery = $relatedModel->getConnection()->table($aliased);
+        }
+
+        $parent->setTable($parentTable);
+
+        // A model that computes its table name ignores setTable(), and would correlate to the wrong row.
+        if ($parent->getTable() !== $parentTable) {
+            return null;
+        }
+
+        $relation = ModelService::resolveRelation($parent, $segment);
+
+        if (! $relation instanceof Relation) {
+            return null;
+        }
+
+        $key = self::compileViaExistenceQuery($parent, $relation, $relatedModel->getKeyName());
+
+        return $key instanceof CompiledExpression
+            ? $subQuery->whereRaw(SafeIdentifierEscaper::buildColumnReference($relatedModel->getKeyName(), $alias) . ' = ' . $key->sql, $key->bindings)
+            : null;
+    }
+
+    /**
+     * A one-of-many relation creates its aggregate subquery when it is defined, on the
+     * connection its related model inherits, so the parent has to be there first.
+     */
+    private static function onReportingConnection(Model $model): Model
+    {
+        $resolved = $model->newInstance();
+        $resolved->setConnection(DataLens::resolveConnectionFor($model));
+
+        return $resolved;
+    }
+
+    private static function readsTable(Relation $relation, string $table): bool
+    {
+        return $relation->getRelated()->getTable() === $table
+            || ($relation instanceof HasOneThrough && $relation->getParent()->getTable() === $table);
+    }
+
+    private static function readableField(Model $model, ?string $field): ?string
+    {
+        if ($field === null) {
+            return $model->getKeyName();
+        }
+
+        return ModelService::isFieldAllowed($model, $field) ? $field : null;
     }
 
     /**
@@ -305,24 +421,6 @@ class RelationColumnExpressionCompiler
      * which means answering with a row the relation never selects — refuse
      * instead, exactly as a to-many operand is refused.
      */
-    private static function isExpressibleOnAlias(Relation $relation, string $segment): bool
-    {
-        if (self::isOneOfMany($relation)) {
-            // Reachable only at a nested hop: a single-segment one-of-many is
-            // routed to the existence query, which reproduces the aggregate
-            // join. Here that join would be dropped and the bare `limit 1`
-            // left behind could resolve a row the relation excludes outright.
-            Log::warning('DataLens: one-of-many relation is only supported as a single-segment operand', [
-                'relation' => $segment,
-                'type' => $relation::class,
-            ]);
-
-            return false;
-        }
-
-        return self::hasOnlyExpressibleQueryState($relation->getQuery()->getQuery(), $segment, 'relation');
-    }
-
     private static function hasOnlyExpressibleQueryState(Builder $query, string $subject, string $origin): bool
     {
         foreach (['joins', 'groups', 'havings', 'unions'] as $clause) {
@@ -611,24 +709,10 @@ class RelationColumnExpressionCompiler
         });
     }
 
-    /**
-     * A hop after the first is an ordinary join, which only relations whose
-     * foreign key sits on the related table can express. HasOneThrough is a
-     * single-result relation and is supported as a *first* hop through the
-     * existence query, but its intermediate table has no alias slot here, so
-     * deeper in a path it degrades to NULL rather than joining against a table
-     * the sub-query never brought in.
-     */
     private static function guardToOne(Relation $relation): void
     {
         if ($relation instanceof HasOne || $relation instanceof MorphOne) {
             return;
-        }
-
-        if ($relation instanceof HasOneThrough) {
-            Log::warning('DataLens: HasOneThrough is only supported as the first hop of a relationship path', [
-                'type' => $relation::class,
-            ]);
         }
 
         throw new UnsupportedRelationException($relation::class);
