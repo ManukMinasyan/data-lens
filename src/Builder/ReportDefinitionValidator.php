@@ -23,6 +23,8 @@ use Padmission\DataLens\Models\CustomReport;
 use Padmission\DataLens\Services\ModelService;
 use Padmission\DataLens\Services\ReportDataService;
 use Padmission\DataLens\Services\SummaryDataService;
+use Padmission\DataLens\Services\VirtualColumnQueryModifier;
+use Padmission\DataLens\Support\AggregateColumnNaming;
 use Padmission\DataLens\Support\FallbackColumnNaming;
 use Padmission\DataLens\Support\FallbackExpressionCompiler;
 use Padmission\DataLens\Support\ModelLabelResolver;
@@ -59,7 +61,7 @@ class ReportDefinitionValidator
         $report = $this->unsavedReport($definition, $globalLogic);
 
         if ($allowlist instanceof FilterAllowlist) {
-            $this->assertColumnsListed($definition, $allowlist);
+            $this->assertColumnsListed($definition, $allowlist, $this->storedFallbackSources($definition, $stored));
             $this->assertFiltersListed($definition, $allowlist);
             $this->assertSummariesListed($definition, $allowlist, $report);
         }
@@ -92,9 +94,13 @@ class ReportDefinitionValidator
         }
     }
 
-    private function assertColumnsListed(ReportDefinition $definition, FilterAllowlist $allowlist): void
+    /**
+     * @param  array<int, string>  $storedSources
+     */
+    private function assertColumnsListed(ReportDefinition $definition, FilterAllowlist $allowlist, array $storedSources): void
     {
         $fallbacks = [];
+        $selectedNames = $this->selectedNames($definition);
 
         foreach ($definition->columns as $column) {
             $label = $this->labelOf($column);
@@ -108,12 +114,13 @@ class ReportDefinitionValidator
             }
 
             if ($this->isFallback($column)) {
-                $this->assertFallbackListed($column, $label, $allowlist);
+                $this->assertFallbackListed($column, $label, $allowlist, $storedSources);
 
-                // Two different fallbacks under one name select under one SQL alias, so both would show the last one.
-                $name = FallbackColumnNaming::alias($column);
+                // Two different columns under one name select under one SQL alias, so both would show the last one.
+                $name = strtolower(FallbackColumnNaming::alias($column));
 
-                if (isset($fallbacks[$name]) && $fallbacks[$name] !== [$column->type, $column->fallback?->toArray()]) {
+                if (in_array($name, $selectedNames, true)
+                    || (isset($fallbacks[$name]) && $fallbacks[$name] !== [$column->type, $column->fallback?->toArray()])) {
                     throw $this->error('fallback_name_repeated', ['label' => $label]);
                 }
 
@@ -128,6 +135,51 @@ class ReportDefinitionValidator
         }
     }
 
+    /**
+     * The names the report's total and virtual columns are selected under.
+     *
+     * @return array<int, string>
+     */
+    private function selectedNames(ReportDefinition $definition): array
+    {
+        return collect($definition->columns)
+            ->reject($this->isFallback(...))
+            ->map(fn (ColumnData $column): ?string => match (true) {
+                ModelService::isVirtualColumn($column->field) => VirtualColumnQueryModifier::getAlias(ModelService::getVirtualColumnKey($column->field)),
+                $column->aggregateFunction instanceof AggregateFunction => AggregateColumnNaming::alias($column, $definition->columns),
+                default => null,
+            })
+            ->filter()
+            ->map(strtolower(...))
+            ->values()
+            ->all();
+    }
+
+    /**
+     * The sources the report already reads. They were accepted before, so a change to
+     * something else in the report must not be refused because of them.
+     *
+     * @return array<int, string>
+     */
+    private function storedFallbackSources(ReportDefinition $definition, ?CustomReport $stored): array
+    {
+        if (! $stored instanceof CustomReport || $stored->getAttribute('data_model') !== $definition->dataModel) {
+            return [];
+        }
+
+        return $stored->columns->toCollection()
+            ->flatMap(fn (ColumnData $column): array => $column->fallback?->sources->items() ?? [])
+            ->reject(fn (FallbackSourceData $source): bool => $source->isLiteral())
+            ->map($this->sourceKey(...))
+            ->values()
+            ->all();
+    }
+
+    private function sourceKey(FallbackSourceData $source): string
+    {
+        return $source->relationship . '|' . ModelService::normalizeCustomFieldName((string) $source->field);
+    }
+
     // The report editor reads the classification from settings, so a column that is a fallback in
     // any one place is held to the fallback rules.
     private function isFallback(ColumnData $column): bool
@@ -136,7 +188,10 @@ class ReportDefinitionValidator
             || in_array(ColumnClassification::FALLBACK, [$column->classification, $column->settings?->classification], true);
     }
 
-    private function assertFallbackListed(ColumnData $column, string $label, FilterAllowlist $allowlist): void
+    /**
+     * @param  array<int, string>  $storedSources
+     */
+    private function assertFallbackListed(ColumnData $column, string $label, FilterAllowlist $allowlist, array $storedSources): void
     {
         $settingsClassification = $column->settings?->classification;
 
@@ -150,10 +205,9 @@ class ReportDefinitionValidator
         }
 
         // Only the sources are checked against the list, so the column's own name must not read anything itself.
-        if (filled($column->alias?->alias)
-            || preg_match('/^[a-z_]\w*$/iD', $column->field) !== 1
-            || ModelService::isCustomField($column->field)
-            || $this->isModelAttribute($allowlist->model(), FallbackColumnNaming::alias($column))) {
+        if (! $this->isPlainName($column->field)
+            || (filled($column->alias?->alias) && ! $this->isPlainName($column->alias->alias))
+            || FallbackColumnNaming::readsModel($allowlist->model(), FallbackColumnNaming::alias($column))) {
             throw $this->error('fallback_name_invalid', ['label' => $label]);
         }
 
@@ -167,7 +221,7 @@ class ReportDefinitionValidator
             $usable++;
 
             if (! $source->isLiteral()) {
-                $this->assertFallbackSourceListed($source, $label, $allowlist);
+                $this->assertFallbackSourceListed($source, $label, $allowlist, in_array($this->sourceKey($source), $storedSources, true));
             }
         }
 
@@ -182,7 +236,12 @@ class ReportDefinitionValidator
         }
     }
 
-    private function assertFallbackSourceListed(FallbackSourceData $source, string $label, FilterAllowlist $allowlist): void
+    private function isPlainName(string $name): bool
+    {
+        return preg_match('/^[a-z_]\w*$/iD', $name) === 1 && ! ModelService::isCustomField($name);
+    }
+
+    private function assertFallbackSourceListed(FallbackSourceData $source, string $label, FilterAllowlist $allowlist, bool $isStored): void
     {
         $relationship = (string) $source->relationship;
 
@@ -194,6 +253,10 @@ class ReportDefinitionValidator
             throw $this->error('fallback_source_to_many', ['label' => $label, 'source' => $this->nameOfSource($source)]);
         }
 
+        if ($isStored) {
+            return;
+        }
+
         $model = $relationship === ''
             ? $allowlist->model()
             : ModelService::getClassFromRelationship($allowlist->model(), $relationship);
@@ -201,18 +264,6 @@ class ReportDefinitionValidator
         if ($model === null || ! FallbackExpressionCompiler::canDisplaySource($model, (string) $source->field)) {
             throw $this->error('fallback_source_unreadable', ['label' => $label, 'source' => $this->nameOfSource($source)]);
         }
-    }
-
-    private function isModelAttribute(string $dataModel, string $name): bool
-    {
-        $model = app($dataModel);
-
-        return ModelService::isStoredColumn($model, $name)
-            || $model->hasGetMutator($name)
-            || $model->hasAttributeMutator($name)
-            || $model->hasCast($name)
-            || $model->relationResolver($dataModel, $name) !== null
-            || method_exists($model, $name);
     }
 
     private function nameOfSource(FallbackSourceData $source): string
@@ -563,6 +614,7 @@ class ReportDefinitionValidator
     private function assertSummaryPathsAllowed(ReportDefinition $definition, SummaryDefinition $summary): void
     {
         $dataModel = $definition->dataModel;
+        $fallbackNames = FallbackColumnNaming::ownNames($definition->columns, $dataModel);
 
         foreach ($summary->fieldPaths() as $path) {
             $field = trim($path['field']);
@@ -575,7 +627,7 @@ class ReportDefinitionValidator
             }
 
             // A fallback column is not on the model, so the model's own column lists cannot name it.
-            if (blank($path['relationship']) && $this->isFallbackName($definition, $field)) {
+            if (blank($path['relationship']) && in_array($field, $fallbackNames, true)) {
                 continue;
             }
 
@@ -611,12 +663,6 @@ class ReportDefinitionValidator
                 }
             }
         }
-    }
-
-    private function isFallbackName(ReportDefinition $definition, string $field): bool
-    {
-        return collect($definition->columns)->contains(fn (ColumnData $column): bool => $this->isFallback($column) && FallbackColumnNaming::alias($column) === $field)
-            && ! $this->isModelAttribute($definition->dataModel, $field);
     }
 
     private function unsavedReport(ReportDefinition $definition, string $globalLogic): CustomReport

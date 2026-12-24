@@ -8,6 +8,8 @@ use Illuminate\Support\Facades\DB;
 use Padmission\DataLens\Builder\InvalidReportDefinition;
 use Padmission\DataLens\Builder\ReportDefinition;
 use Padmission\DataLens\Builder\ReportDefinitionValidator;
+use Padmission\DataLens\Contracts\FilterAllowlist;
+use Padmission\DataLens\DataLens;
 use Padmission\DataLens\DataLensPlugin;
 use Padmission\DataLens\Enums\ColumnClassification;
 use Padmission\DataLens\Filters\Allowlist\ModelFilterAllowlist;
@@ -407,7 +409,7 @@ it('refuses two different fallback columns under one field name', function (): v
         fallbackColumn([['field' => 'title'], $none]),
         fallbackColumn([['relationship' => 'user', 'field' => 'name'], $none], ['label' => 'Best name']),
     ]), nestedPostAllowlist()))
-        ->toThrow(InvalidReportDefinition::class, 'The column Best name has the same field name as another fallback column.');
+        ->toThrow(InvalidReportDefinition::class, 'The column Best name has the same name as another column.');
 });
 
 it('refuses a virtual column source it cannot read, with or without an allowlist', function (array $source, bool $listed): void {
@@ -461,8 +463,48 @@ it('refuses a fallback column whose own name reaches past its sources', function
     'line break' => [['field' => "fb_a\n"]],
     'alias that reads an accessor' => [['alias' => ['alias' => 'masked']]],
     'alias that overwrites the key' => [['alias' => ['alias' => 'id']]],
-    'any alias' => [['alias' => ['alias' => 'harmless']]],
+    'alias of a virtual column' => [['alias' => ['alias' => 'virtual_secret']]],
+    'alias that becomes the key' => [['alias' => ['alias' => 'Id']]],
+    'alias of a relationship' => [['alias' => ['alias' => 'user']]],
+    'alias with a space' => [['alias' => ['alias' => 'best title']]],
+    'alias with a line break' => [['alias' => ['alias' => "best\n"]]],
+    'path as alias' => [['alias' => ['alias' => 'user.email']]],
+    'custom field as alias' => [['alias' => ['alias' => 'custom_fields__secret']]],
     'name whose column is an accessor' => [['field' => 'secret']],
+]);
+
+it('accepts an alias of its own on a fallback column', function (): void {
+    PostWithGuardedAttributes::create(['title' => 'Shown', 'content' => 'hidden']);
+    $column = fallbackColumn([['field' => 'title'], ['type' => 'literal', 'literal' => 'None']], ['alias' => ['alias' => 'best_title']]);
+    $definition = postDefinition([$column], overrides: ['data_model' => PostWithGuardedAttributes::class]);
+
+    expect(definitionValidator()->validateAndCount($definition, fallbackGuardAllowlist()))->toBe(1);
+
+    $report = CustomReport::factory()->create(['data_model' => PostWithGuardedAttributes::class, 'columns' => $definition->toArray()['columns']]);
+
+    expect(app(ReportDataService::class)->getSampleValues($report, 1))->toBe([['Shown']]);
+});
+
+it('refuses a fallback column named like another column', function (string $model, array $other, string $alias, FilterAllowlist $allowlist): void {
+    $column = fallbackColumn([['field' => $model === User::class ? 'name' : 'title'], ['type' => 'literal', 'literal' => 'None']], ['alias' => ['alias' => $alias]]);
+
+    foreach ([[$column, $other], [$other, $column]] as $columns) {
+        expect(fn () => definitionValidator()->validate(postDefinition($columns, overrides: ['data_model' => $model]), $allowlist))
+            ->toThrow(InvalidReportDefinition::class, 'The column Best title has the same name as another column.');
+    }
+})->with([
+    'total' => fn (): array => [
+        User::class,
+        ['field' => 'id', 'label' => 'Posts', 'type' => 'number', 'classification' => 'aggregate', 'relationship' => 'posts', 'aggregate_function' => 'count'],
+        'posts_count',
+        userPostsAllowlist(),
+    ],
+    'fallback' => fn (): array => [
+        PostWithGuardedAttributes::class,
+        fallbackColumn([['type' => 'literal', 'literal' => 'A'], ['type' => 'literal', 'literal' => 'B']], ['label' => 'Best title', 'field' => 'fb_other', 'alias' => ['alias' => 'same']]),
+        'same',
+        fallbackGuardAllowlist(),
+    ],
 ]);
 
 it('shows only its sources when a fallback column keeps the name of a real field', function (string $field): void {
@@ -484,6 +526,40 @@ it('refuses a source the fallback cannot show as a normal column does', function
 
     expect(fn () => definitionValidator()->validate(postDefinition([$column], overrides: ['data_model' => PostWithGuardedAttributes::class]), fallbackGuardAllowlist(['title', 'content'])))
         ->toThrow(InvalidReportDefinition::class, 'The column Best title uses Content, which can\'t be read in a fallback column.');
+});
+
+it('accepts a source the report already reads, and refuses it as a new one', function (): void {
+    $kept = fallbackColumn([['field' => 'title'], ['field' => 'content']]);
+    $new = fallbackColumn([['field' => 'title'], ['field' => 'content']], ['field' => 'fb_other', 'label' => 'Other']);
+    $stored = CustomReport::factory()->create(['data_model' => PostWithGuardedAttributes::class, 'columns' => [$kept]]);
+    $allowlist = fallbackGuardAllowlist(['title', 'content']);
+    $changed = postDefinition([[...$kept, 'label' => 'Renamed'], 'title'], overrides: ['data_model' => PostWithGuardedAttributes::class]);
+
+    expect(definitionValidator()->validateAndCount($changed, $allowlist, stored: $stored))->toBe(0)
+        ->and(fn () => definitionValidator()->validateAndCount($changed, fallbackGuardAllowlist(['title']), stored: $stored))
+        ->toThrow(InvalidReportDefinition::class, 'uses Content, which isn\'t available')
+        ->and(fn () => definitionValidator()->validateAndCount(postDefinition([$new], overrides: ['data_model' => PostWithGuardedAttributes::class]), $allowlist))
+        ->toThrow(InvalidReportDefinition::class, 'uses Content, which can\'t be read in a fallback column.');
+});
+
+it('shows the values of a fallback column in a summary when only some columns are included', function (): void {
+    config()->set('data-lens.included_columns', ['global' => [], 'models' => [Post::class => ['id', 'title']]]);
+    Post::create(['title' => 'First', 'content' => 'Body']);
+    Post::create(['title' => '', 'content' => 'Secret']);
+
+    $values = function (array $overrides, string $group): array {
+        $report = CustomReport::factory()->create(['data_model' => Post::class, 'columns' => [
+            fallbackColumn([['field' => 'title'], ['type' => 'literal', 'literal' => 'None']], $overrides),
+        ]]);
+        $summary = DataLens::newCustomReportSummaryModel()
+            ->forceFill(['name' => 'By title', 'configuration' => summaryOf($group, $group)[0]['configuration'], 'cache_enabled' => false])
+            ->setRelation('customReport', $report);
+
+        return app(SummaryDataService::class)->getSummaryData($summary)->pluck($group)->all();
+    };
+
+    expect($values([], 'fallback_fb_title'))->toBe(['First', 'None'])
+        ->and($values(['alias' => ['alias' => 'content']], 'content'))->toBe(['NULL']);
 });
 
 it('accepts a summary grouped by a fallback column when only some columns are included', function (?string $allowlisted): void {
