@@ -14,11 +14,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **Virtual columns work as fallback sources** on the report's own model. Before, a report with one failed to run. A related model's virtual columns are no longer offered as a source, and the builder API refuses them.
 
+- **`FallbackExpressionCompiler::canDisplaySource($modelClass, $field)`** tells you whether a fallback over a field shows the same thing a normal column does.
+
+### Changed
+
+- **Fallback columns show labels instead of stored keys.** This changes what saved reports show. In a text or badge column, an enum source now shows its label ("In Progress", not `in_progress`), a true/false cast shows Yes or No, and a single choice custom field shows the option's name instead of its id. Exports, the API, search and summaries use the same text, so update a filter, saved search or integration that looks for the stored key. An option that was removed counts as missing, so the next source is used. Number, date and money columns are unchanged, and a fallback badge keeps its neutral color.
+
+- **Fields a fallback can't show properly are no longer offered as sources**: encrypted, array and custom class casts, fields with an accessor, and encrypted, multiple choice or lookup custom fields. Saved ones are kept.
+
+- **A fallback constant made only of spaces is ignored**, like an empty one.
+
 ### Fixed
 
 - **One-of-many and has-one-through relationships work inside a longer path.** A fallback source or calculated column that read through a relation such as `latestOfMany()` in a path of two or more levels showed a blank. It now shows the value from the record the relation picks. A one-of-many relation from a table to itself now picks the right record too.
 
 - **A custom field read through a relationship in a fallback column comes from the right record.** It ignored one-of-many rules, ordering, conditions and soft deletes on the way there.
+
+- **Relations with their own conditions or order work inside a longer path.** One such as `hasOne()->latest('id')` made the report fail, or gave a later record's value. Scopes a relation removes (`withTrashed()`), a custom owner key on `morphTo()`, and the relation's order before its model's are now followed too. A relation with an extra join, a group, or an offset can't be read this way, so the fallback window refuses it.
+
+- **The type of a custom field column resolves from a model class name.** It threw a `TypeError`.
+
+- **The report builder API accepts a summary on a fallback column** when `included_columns` lists the model's columns.
 
 ## [4.0.0] - 2026-12-23
 
