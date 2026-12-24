@@ -35,7 +35,7 @@ class FallbackConfigAction
     /**
      * @var array<string, array<string, string>>
      */
-    private array $displayableOptions = [];
+    private array $offeredOptions = [];
 
     public static function make(): self
     {
@@ -370,13 +370,13 @@ class FallbackConfigAction
             ->flip()
             ->all();
 
-        return array_intersect_key($options, $this->displayableOptionsFor($modelClass, $relationship) + $savedFields);
+        return array_intersect_key($options, $this->offeredOptionsFor($modelClass, $relationship) + $savedFields);
     }
 
     /**
      * @return array<string, string>
      */
-    private function displayableOptionsFor(?string $modelClass, mixed $relationship): array
+    private function offeredOptionsFor(?string $modelClass, mixed $relationship): array
     {
         $path = is_string($relationship) ? $relationship : '';
         $owner = $modelClass === null || $path === ''
@@ -387,10 +387,10 @@ class FallbackConfigAction
             return [];
         }
 
-        return $this->displayableOptions["{$modelClass}:{$path}"] ??= (function () use ($modelClass, $path, $owner): array {
+        return $this->offeredOptions["{$modelClass}:{$path}"] ??= (function () use ($modelClass, $path, $owner): array {
             $options = $this->fieldOptionsFor($modelClass, $path);
 
-            return array_intersect_key($options, array_flip(FallbackSourceDisplay::displayableFields($owner, array_keys($options))));
+            return array_intersect_key($options, array_flip(FallbackSourceDisplay::offeredFields($owner, array_keys($options))));
         })();
     }
 
@@ -466,9 +466,9 @@ class FallbackConfigAction
             // A brand-new fallback column carries a generated `fb_<hash>` field
             // name, which is an internal id rather than a real column — seeding
             // it as the first source would offer the user nonsense. Only seed
-            // when the column was promoted from a real field a fallback can show.
+            // when the column was promoted from a real field the picker offers.
             $currentField = (string) $get('field');
-            $seedField = array_key_exists($currentField, $this->displayableOptionsFor($this->getModelClass($get), null)) ? $currentField : null;
+            $seedField = array_key_exists($currentField, $this->offeredOptionsFor($this->getModelClass($get), null)) ? $currentField : null;
 
             return [
                 'sources' => [

@@ -5,11 +5,20 @@ declare(strict_types=1);
 namespace Padmission\DataLens\Support;
 
 use BackedEnum;
+use Illuminate\Contracts\Database\Eloquent\Castable;
+use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
+use Illuminate\Contracts\Database\Eloquent\CastsInboundAttributes;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Padmission\DataLens\Columns\Table\TableColumnConfigurator;
+use Padmission\DataLens\DataLens;
+use Padmission\DataLens\Enums\DatabaseColumnType;
 use Padmission\DataLens\Services\EnumService;
 use Padmission\DataLens\Services\ModelService;
+use Relaticle\CustomFields\Enums\FieldDataType;
 use Relaticle\CustomFields\Models\Contracts\HasCustomFields;
 use Throwable;
 
@@ -23,6 +32,8 @@ use Throwable;
  */
 class FallbackSourceDisplay
 {
+    private const array SAMPLE_VALUES = ['Sample text', '(202) 555-0123', '+12025550123', '42'];
+
     private const array PLAIN_CASTS = [
         'int', 'integer', 'real', 'float', 'double', 'decimal', 'string', 'hashed', 'bool', 'boolean',
         'date', 'datetime', 'custom_datetime', 'immutable_date', 'immutable_datetime', 'immutable_custom_datetime',
@@ -55,32 +66,44 @@ class FallbackSourceDisplay
     /**
      * Wrap a compiled source so that a stored key reads as its label.
      */
-    public static function withLabels(CompiledExpression $source, Model $owner, string $field, bool $isPostgres): CompiledExpression
+    public static function withLabels(CompiledExpression $source, Model $owner, string $field, string $driver): CompiledExpression
     {
         if (ModelService::isVirtualColumn($field)) {
             return $source;
         }
 
         if (ModelService::isCustomField($field)) {
-            return self::withOptionNames($source, $owner, $field, $isPostgres);
+            return self::withCustomFieldLabels($source, $owner, $field, $driver);
         }
 
         if (EnumService::castsToEnum($owner, $field)) {
-            return self::caseOver($source, self::enumLabels((string) EnumService::getEnumClass($owner, $field)), $isPostgres);
+            return self::caseOver($source, self::enumLabels((string) EnumService::getEnumClass($owner, $field)), $driver);
         }
 
         if (in_array(self::castName($owner, $field), ['bool', 'boolean'], true)) {
-            $yes = __('data-lens::data-lens.yes');
-            $no = __('data-lens::data-lens.no');
-
-            // Postgres prints a boolean as a word, and an integer column with this cast as a digit.
-            return self::caseOver($source, [
-                [1, $yes], [0, $no],
-                ...($isPostgres ? [['true', $yes], ['false', $no]] : []),
-            ], $isPostgres);
+            return self::withYesAndNo($source, $driver);
         }
 
         return $source;
+    }
+
+    /**
+     * The given fields the picker offers. A class cast may show something else than the stored
+     * value, which the author can see for themselves in the report.
+     *
+     * @param  array<int, string>  $fields
+     * @return array<int, string>
+     */
+    public static function offeredFields(string $modelClass, array $fields): array
+    {
+        $model = app($modelClass);
+
+        return [
+            ...self::displayableFields($modelClass, $fields),
+            ...array_filter($fields, fn (string $field): bool => self::isReadableClassCast($model, $field)
+                && ! $model->hasGetMutator($field)
+                && ! $model->hasAttributeGetMutator($field)),
+        ];
     }
 
     private static function canDisplayColumn(Model $model, string $field): bool
@@ -89,9 +112,60 @@ class FallbackSourceDisplay
             return false;
         }
 
+        if (self::isReadableClassCast($model, $field)) {
+            return self::classCastShowsStoredText($model, $field);
+        }
+
         $cast = self::castName($model, $field);
 
         return $cast === null || in_array($cast, self::PLAIN_CASTS, true) || EnumService::castsToEnum($model, $field);
+    }
+
+    private static function isReadableClassCast(Model $model, string $field): bool
+    {
+        $cast = (string) ($model->getCasts()[$field] ?? '');
+
+        return collect([Castable::class, CastsAttributes::class, CastsInboundAttributes::class])
+            ->contains(fn (string $contract): bool => is_subclass_of(Str::before($cast, ':'), $contract))
+            && ! str_contains(strtolower($cast), 'encrypted');
+    }
+
+    /**
+     * What a cast shows is known only to its own code, so a few values are stored and read back
+     * through it. Some casts accept only certain values, so a refused one says nothing.
+     */
+    private static function classCastShowsStoredText(Model $model, string $field): bool
+    {
+        $columnType = Schema::connection(DataLens::resolveConnectionFor($model))->getColumnType($model->getTable(), $field);
+
+        if (! in_array(DatabaseColumnType::fromType($columnType), [DatabaseColumnType::STRING, DatabaseColumnType::TEXT], true)) {
+            return false;
+        }
+
+        $matches = 0;
+
+        foreach (self::SAMPLE_VALUES as $sample) {
+            try {
+                $stored = $model->newInstance()->setAttribute($field, $sample)->getAttributes()[$field] ?? null;
+
+                if ($stored === null) {
+                    continue;
+                }
+
+                $value = $model->newInstance()->setRawAttributes([$field => $stored])->getAttribute($field);
+                $shown = (string) app(TableColumnConfigurator::class)->toRenderableState($value);
+            } catch (Throwable) {
+                continue;
+            }
+
+            if ($shown !== (string) $stored) {
+                return false;
+            }
+
+            $matches++;
+        }
+
+        return $matches > 0;
     }
 
     private static function castName(Model $model, string $field): ?string
@@ -116,13 +190,20 @@ class FallbackSourceDisplay
         );
     }
 
-    private static function withOptionNames(CompiledExpression $source, Model $owner, string $field, bool $isPostgres): CompiledExpression
+    private static function withCustomFieldLabels(CompiledExpression $source, Model $owner, string $field, string $driver): CompiledExpression
     {
         $code = self::customFieldCode($field);
-        $versions = self::customFields($owner, [$field], ['options'])->get($code);
+        $versions = self::customFields($owner, [$field], withOptions: true)->get($code);
 
-        if (! self::canDisplayCustomField($versions)
-            || ! $versions->every(fn (mixed $customField): bool => $customField->isChoiceField() && ! $customField->typeData->acceptsArbitraryValues)) {
+        if (! self::canDisplayCustomField($versions)) {
+            return $source;
+        }
+
+        if ($versions->every(fn (mixed $customField): bool => $customField->typeData->dataType === FieldDataType::BOOLEAN)) {
+            return self::withYesAndNo($source, $driver);
+        }
+
+        if (! $versions->every(fn (mixed $customField): bool => $customField->isChoiceField() && ! $customField->typeData->acceptsArbitraryValues)) {
             return $source;
         }
 
@@ -132,15 +213,26 @@ class FallbackSourceDisplay
             ->all();
 
         // A normal column shows nothing for an option that was removed, so the next source answers.
-        return self::caseOver($source, $names, $isPostgres, keepsUnknown: false);
+        return self::caseOver($source, $names, $driver, keepsUnknown: false);
+    }
+
+    private static function withYesAndNo(CompiledExpression $source, string $driver): CompiledExpression
+    {
+        $yes = __('data-lens::data-lens.yes');
+        $no = __('data-lens::data-lens.no');
+
+        // Postgres prints a boolean as a word, and an integer column with this cast as a digit.
+        return self::caseOver($source, [
+            [1, $yes], [0, $no],
+            ...($driver === FallbackExpressionCompiler::DRIVER_PGSQL ? [['true', $yes], ['false', $no]] : []),
+        ], $driver);
     }
 
     /**
      * @param  array<int, string>  $fields
-     * @param  array<int, string>  $with
      * @return Collection<string, Collection<int, mixed>>
      */
-    private static function customFields(Model $model, array $fields, array $with = []): Collection
+    private static function customFields(Model $model, array $fields, bool $withOptions = false): Collection
     {
         if ($fields === [] || ! Utils::integrationCustomFieldsEnabled() || ! $model instanceof HasCustomFields) {
             return collect();
@@ -148,7 +240,7 @@ class FallbackSourceDisplay
 
         return $model->customFields()
             ->whereIn('code', array_map(self::customFieldCode(...), $fields))
-            ->with($with)
+            ->when($withOptions, fn (Builder $query): Builder => $query->with('options'))
             ->get()
             ->toBase()
             ->groupBy('code');
@@ -181,20 +273,27 @@ class FallbackSourceDisplay
     /**
      * @param  array<int, array{0: int|string, 1: string}>  $labels  stored value and label pairs
      */
-    private static function caseOver(CompiledExpression $source, array $labels, bool $isPostgres, bool $keepsUnknown = true): CompiledExpression
+    private static function caseOver(CompiledExpression $source, array $labels, string $driver, bool $keepsUnknown = true): CompiledExpression
     {
         if ($labels === []) {
             return $keepsUnknown ? $source : CompiledExpression::null();
         }
 
+        $isPostgres = $driver === FallbackExpressionCompiler::DRIVER_PGSQL;
+
         // Postgres compares and returns one type per CASE, and the labels are text.
         $sql = $isPostgres ? "({$source->sql})::text" : $source->sql;
+
+        // MySQL's usual collations ignore case and accents, which would mix up values that differ only there.
+        $compared = $driver === FallbackExpressionCompiler::DRIVER_MYSQL && is_string($labels[0][0])
+            ? "CONVERT({$sql} USING utf8mb4) COLLATE utf8mb4_bin"
+            : $sql;
         $pairs = $isPostgres
             ? array_map(fn (array $label): array => [(string) $label[0], $label[1]], $labels)
             : $labels;
 
         return new CompiledExpression(
-            "CASE {$sql}" . str_repeat(' WHEN ? THEN ?', count($pairs)) . ($keepsUnknown ? " ELSE {$sql}" : '') . ' END',
+            "CASE {$compared}" . str_repeat(' WHEN ? THEN ?', count($pairs)) . ($keepsUnknown ? " ELSE {$sql}" : '') . ' END',
             [...$source->bindings, ...array_merge(...$pairs), ...($keepsUnknown ? $source->bindings : [])],
         );
     }

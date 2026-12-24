@@ -2,9 +2,14 @@
 
 declare(strict_types=1);
 
+use Filament\Support\Contracts\HasLabel;
+use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
+use Illuminate\Database\Eloquent\Casts\AsEncryptedCollection;
 use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Stringable;
 use Padmission\DataLens\Contracts\HasDataLensVirtualColumns;
 use Padmission\DataLens\Data\FallbackDefinition;
 use Padmission\DataLens\Data\VirtualColumnDefinition;
@@ -34,6 +39,87 @@ class LabelOrderItem extends OrderItem
     public function order(): BelongsTo
     {
         return $this->belongsTo(EnumStatusOrder::class, 'order_id');
+    }
+}
+
+enum LabelCaseStatus: string implements HasLabel
+{
+    case Upper = 'OK';
+    case Lower = 'ok';
+    case Accent = 'ók';
+
+    public function getLabel(): string
+    {
+        return "{$this->name} label";
+    }
+}
+
+/**
+ * Stores digits and shows them unchanged, as a phone number cast that keeps one stored form does.
+ */
+class LabelDigitsCast implements CastsAttributes
+{
+    public function get(Model $model, string $key, mixed $value, array $attributes): ?Stringable
+    {
+        return $value === null ? null : str($value);
+    }
+
+    public function set(Model $model, string $key, mixed $value, array $attributes): ?string
+    {
+        $digits = preg_replace('/\D/', '', (string) $value);
+
+        return $digits === '' ? throw new InvalidArgumentException('Not a number.') : $digits;
+    }
+}
+
+class LabelUpperCast implements CastsAttributes
+{
+    public function get(Model $model, string $key, mixed $value, array $attributes): string
+    {
+        return strtoupper((string) $value);
+    }
+
+    public function set(Model $model, string $key, mixed $value, array $attributes): string
+    {
+        return (string) $value;
+    }
+}
+
+class LabelCentsCast implements CastsAttributes
+{
+    public function get(Model $model, string $key, mixed $value, array $attributes): float
+    {
+        return $value / 100;
+    }
+
+    public function set(Model $model, string $key, mixed $value, array $attributes): int
+    {
+        return (int) ((float) $value * 100);
+    }
+}
+
+class LabelClassCastContact extends Contact
+{
+    protected $table = 'contacts';
+
+    protected function casts(): array
+    {
+        return [
+            'name' => LabelUpperCast::class,
+            'phone' => LabelDigitsCast::class,
+            'email' => AsEncryptedCollection::class,
+            'tenant_id' => LabelCentsCast::class,
+        ];
+    }
+}
+
+class LabelCaseContact extends Contact
+{
+    protected $table = 'contacts';
+
+    protected function casts(): array
+    {
+        return ['phone' => LabelCaseStatus::class];
     }
 }
 
@@ -113,6 +199,37 @@ it('shows the label of a related string enum source, and keeps a value the enum 
 
     expect(labelValues(labelReport(LabelOrderItem::class, [['relationship' => 'order', 'field' => 'status'], NOTHING])))
         ->toBe(['Active', 'archived']);
+});
+
+it('tells enum values apart that differ only by case or accent', function (): void {
+    foreach (LabelCaseStatus::cases() as $status) {
+        LabelCaseContact::create(['name' => 'x', 'phone' => $status]);
+    }
+
+    expect(labelValues(labelReport(LabelCaseContact::class, [['field' => 'phone'], NOTHING])))
+        ->toBe(['Upper label', 'Lower label', 'Accent label']);
+});
+
+it('shows yes and no for a custom field toggle or checkbox', function (string $type): void {
+    config()->set('data-lens.integrations.custom_fields', true);
+    $field = labelCustomField('agreed', $type);
+
+    foreach ([true, false, null] as $value) {
+        $contact = Contact::create(['name' => 'x']);
+
+        if ($value !== null) {
+            CustomFieldValue::create(['custom_field_id' => $field->getKey(), 'entity_type' => Contact::class, 'entity_id' => $contact->id, $field->getValueColumn() => $value]);
+        }
+    }
+
+    expect(labelValues(labelReport(Contact::class, [['field' => 'custom_fields::agreed'], NOTHING])))->toBe(['Yes', 'No', 'None']);
+})->with(['toggle', 'checkbox']);
+
+it('keeps the stored value of a class cast that was saved as a source', function (): void {
+    LabelClassCastContact::create(['name' => 'Mixed', 'tenant_id' => 12.5]);
+
+    expect(labelValues(labelReport(LabelClassCastContact::class, [['field' => 'tenant_id'], NOTHING])))->toBe(['1250'])
+        ->and(labelValues(labelReport(LabelClassCastContact::class, [['field' => 'name'], NOTHING])))->toBe(['Mixed']);
 });
 
 it('keeps bindings in order around a labelled source', function (): void {
@@ -209,9 +326,25 @@ it('compares text with text on Postgres', function (): void {
         'pgsql',
     );
 
-    expect($compiled->sql)->toStartWith('CASE (')->toContain(')::text WHEN ? THEN ?')
+    expect($compiled->sql)->toContain('CASE (')->toContain(')::text WHEN ? THEN ?')
         ->and($compiled->bindings)->toContain('3', 'High')->not->toContain(3);
 });
+
+it('gives every source of a text column one type on Postgres', function (bool $treatBlankAsMissing): void {
+    $compiled = FallbackExpressionCompiler::compile(
+        FallbackDefinition::from([
+            'sources' => [['field' => 'id'], ['field' => 'subject'], ['field' => 'is_open'], NOTHING],
+            'treat_blank_as_missing' => $treatBlankAsMissing,
+        ]),
+        new Ticket,
+        ColumnType::BADGE,
+        'pgsql',
+    );
+    $number = FallbackExpressionCompiler::compile(FallbackDefinition::from(['sources' => [['field' => 'id']]]), new Ticket, ColumnType::NUMBER, 'pgsql');
+
+    expect($compiled->sql)->toContain('.`id`)::text')->toContain('.`subject`)::text')->toContain('END)::text')
+        ->and($number->sql)->not->toContain('::text');
+})->with([true, false]);
 
 it('says which fields a fallback can show as a normal column does', function (string $model, string $field, bool $expected): void {
     expect(FallbackExpressionCompiler::canDisplaySource($model, $field))->toBe($expected);
@@ -226,6 +359,10 @@ it('says which fields a fallback can show as a normal column does', function (st
     'unknown virtual column' => [LabelCastContact::class, 'virtual::nope', false],
     'encrypted cast' => [LabelCastContact::class, 'phone', false],
     'array cast' => [LabelCastContact::class, 'email', false],
+    'class cast that shows the stored text' => [LabelClassCastContact::class, 'phone', true],
+    'class cast that shows other text' => [LabelClassCastContact::class, 'name', false],
+    'class cast over a number' => [LabelClassCastContact::class, 'tenant_id', false],
+    'encrypted class cast' => [LabelClassCastContact::class, 'email', false],
     'accessor over the stored value' => [LabelCastContact::class, 'name', false],
     'not a column' => [Post::class, 'nope', false],
     'related path' => [Post::class, 'user.name', false],

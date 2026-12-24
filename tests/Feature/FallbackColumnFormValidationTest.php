@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Livewire\Livewire;
 use Padmission\DataLens\Enums\ColumnClassification;
@@ -218,11 +220,24 @@ test('a saved source deeper than the limit is kept', function (): void {
     expect(savedSources($component)[0])->toEqual($saved);
 });
 
+class FallbackFormShoutCast implements CastsAttributes
+{
+    public function get(Model $model, string $key, mixed $value, array $attributes): string
+    {
+        return strtoupper((string) $value);
+    }
+
+    public function set(Model $model, string $key, mixed $value, array $attributes): string
+    {
+        return (string) $value;
+    }
+}
+
 class FallbackFormPost extends Post
 {
     protected $table = 'posts';
 
-    protected $casts = ['content' => 'encrypted'];
+    protected $casts = ['content' => 'encrypted', 'title' => FallbackFormShoutCast::class];
 
     public function secondPost(): HasOne
     {
@@ -236,6 +251,15 @@ test('the modal offers only fields a fallback can show', function (): void {
     setPickedSource($component, ['field' => 'content'])->call('callMountedAction');
 
     expect($component->errors()->first('mountedActions.0.data.sources.picked.field'))->toBe("This field isn't available for this report.")
+        ->and(savedSources($component)[0]['field'])->toBe('title');
+});
+
+test('the modal offers a field with a class cast', function (): void {
+    $component = openFallbackModal([['type' => 'column', 'field' => 'published_at'], ['type' => 'literal', 'literal' => 'None']], FallbackFormPost::class);
+
+    setPickedSource($component, ['field' => 'title'])->call('callMountedAction');
+
+    expect($component->errors()->all())->toBe([])
         ->and(savedSources($component)[0]['field'])->toBe('title');
 });
 

@@ -24,11 +24,11 @@ use Throwable;
  */
 class FallbackExpressionCompiler
 {
-    private const string DRIVER_MYSQL = 'mysql';
+    public const string DRIVER_MYSQL = 'mysql';
 
     private const string DRIVER_MARIADB = 'mariadb';
 
-    private const string DRIVER_PGSQL = 'pgsql';
+    public const string DRIVER_PGSQL = 'pgsql';
 
     private const string DRIVER_SQLITE = 'sqlite';
 
@@ -214,7 +214,7 @@ class FallbackExpressionCompiler
             $branch,
             blank($source->relationship) ? $baseModel : app($ownerClass),
             (string) $source->field,
-            isPostgres: $driver === self::DRIVER_PGSQL,
+            $driver,
         );
     }
 
@@ -230,23 +230,16 @@ class FallbackExpressionCompiler
         ColumnType $outputType,
         string $driver,
     ): string {
-        if (! $definition->treatBlankAsMissing) {
+        if (! self::isTextual($outputType) || $source->isLiteral()) {
             return $sql;
         }
 
-        if (! self::isTextual($outputType)) {
-            return $sql;
-        }
-
-        if ($source->isLiteral()) {
-            return $sql;
-        }
-
+        // Postgres also refuses a COALESCE over branches of different types.
         if ($driver === self::DRIVER_PGSQL) {
-            return "NULLIF(TRIM(({$sql})::text), '')";
+            $sql = "({$sql})::text";
         }
 
-        return "NULLIF(TRIM({$sql}), '')";
+        return $definition->treatBlankAsMissing ? "NULLIF(TRIM({$sql}), '')" : $sql;
     }
 
     private static function isTextual(ColumnType $type): bool
