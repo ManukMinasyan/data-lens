@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Livewire\Livewire;
 use Padmission\DataLens\Enums\ColumnClassification;
 use Padmission\DataLens\Enums\ColumnType;
@@ -215,4 +216,43 @@ test('a saved source deeper than the limit is kept', function (): void {
     $component = openFallbackModal([$saved, LAST_SOURCE])->call('callMountedAction')->assertHasNoErrors();
 
     expect(savedSources($component)[0])->toEqual($saved);
+});
+
+class FallbackFormPost extends Post
+{
+    protected $table = 'posts';
+
+    protected $casts = ['content' => 'encrypted'];
+
+    public function secondPost(): HasOne
+    {
+        return $this->hasOne(Post::class, 'user_id', 'user_id')->orderBy('id')->skip(1);
+    }
+}
+
+test('the modal offers only fields a fallback can show', function (): void {
+    $component = openFallbackModal([['type' => 'column', 'field' => 'title'], ['type' => 'literal', 'literal' => 'None']], FallbackFormPost::class);
+
+    setPickedSource($component, ['field' => 'content'])->call('callMountedAction');
+
+    expect($component->errors()->first('mountedActions.0.data.sources.picked.field'))->toBe("This field isn't available for this report.")
+        ->and(savedSources($component)[0]['field'])->toBe('title');
+});
+
+test('the modal keeps a saved field a fallback cannot show', function (): void {
+    $component = openFallbackModal([['type' => 'column', 'field' => 'content'], ['type' => 'literal', 'literal' => 'None']], FallbackFormPost::class)
+        ->call('callMountedAction');
+
+    expect($component->errors()->all())->toBe([])
+        ->and(savedSources($component)[0]['field'])->toBe('content');
+});
+
+test('the modal says so when a path has state a fallback cannot follow', function (): void {
+    $component = openFallbackModal([['type' => 'column', 'field' => 'title'], ['type' => 'literal', 'literal' => 'None']], FallbackFormPost::class);
+
+    setPickedSource($component, ['relationship' => 'secondPost', 'field' => 'title'])->call('callMountedAction');
+
+    expect($component->errors()->all())->toContain("This relationship can't be used in a fallback column. Choose another one.")
+        ->and(savedSources($component)[0]['field'])->toBe('title')
+        ->and(savedSources($component)[0]['relationship'] ?? null)->toBeNull();
 });

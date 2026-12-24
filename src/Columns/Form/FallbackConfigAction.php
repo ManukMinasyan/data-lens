@@ -24,6 +24,7 @@ use Padmission\DataLens\Enums\FallbackSourceType;
 use Padmission\DataLens\Services\ModelService;
 use Padmission\DataLens\Support\CompiledExpression;
 use Padmission\DataLens\Support\FallbackExpressionCompiler;
+use Padmission\DataLens\Support\FallbackSourceDisplay;
 use Padmission\DataLens\Support\ModelLabelResolver;
 use Padmission\DataLens\Support\MorphTargetResolver;
 use Padmission\DataLens\Support\RelationColumnExpressionCompiler;
@@ -31,6 +32,11 @@ use Padmission\DataLens\Support\RelationshipPathSegment;
 
 class FallbackConfigAction
 {
+    /**
+     * @var array<string, array<string, string>>
+     */
+    private array $displayableOptions = [];
+
     public static function make(): self
     {
         return Container::getInstance()->make(self::class);
@@ -106,6 +112,7 @@ class FallbackConfigAction
         $modelClass = $this->getModelClass($get);
         $relationshipOptions = $this->getRelationshipOptions($modelClass);
         $savedPaths = $this->savedPaths($get);
+        $savedSources = $get('fallback')['sources'] ?? [];
         $relationshipConfigAction = $this->relationshipConfigAction($modelClass);
 
         return [
@@ -165,7 +172,7 @@ class FallbackConfigAction
 
                     Select::make('field')
                         ->label(__('data-lens::data-lens.columns.fallback.source_field'))
-                        ->options(fn (Get $get): array => $this->getSourceFieldOptions($get, $modelClass))
+                        ->options(fn (Get $get): array => $this->getSourceFieldOptions($get, $modelClass, $savedSources))
                         ->columnSpan(['lg' => $relationshipOptions === [] ? 10 : 5])
                         ->searchable()
                         ->visible(fn (Get $get): bool => ! $this->isLiteralType($get('type')))
@@ -324,8 +331,8 @@ class FallbackConfigAction
             return __('data-lens::data-lens.validation.invalid_relationship');
         }
 
-        // A path saved under a higher limit, or before its relation changed, stays as it is
-        // until someone picks another one.
+        // A path already in the saved chain is accepted on any row, so a lower limit or a changed
+        // relation does not block other edits. One that no longer reads is reported after saving.
         if (in_array($path, $savedPaths, true)) {
             return null;
         }
@@ -350,9 +357,41 @@ class FallbackConfigAction
      * The `field` select sits inside the repeater, so it reads the relationship
      * of its own row rather than the one captured when the schema was built.
      */
-    private function getSourceFieldOptions(Get $get, ?string $modelClass): array
+    private function getSourceFieldOptions(Get $get, ?string $modelClass, array $savedSources): array
     {
-        return $this->fieldOptionsFor($modelClass, $get('relationship'));
+        $relationship = $get('relationship');
+        $options = $this->fieldOptionsFor($modelClass, $relationship);
+
+        // A field saved before it was held to this rule stays until someone picks another one.
+        $savedFields = collect($savedSources)
+            ->filter(fn (mixed $source): bool => is_array($source) && (string) ($source['relationship'] ?? '') === (string) $relationship)
+            ->pluck('field')
+            ->filter(fn (mixed $field): bool => is_string($field))
+            ->flip()
+            ->all();
+
+        return array_intersect_key($options, $this->displayableOptionsFor($modelClass, $relationship) + $savedFields);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function displayableOptionsFor(?string $modelClass, mixed $relationship): array
+    {
+        $path = is_string($relationship) ? $relationship : '';
+        $owner = $modelClass === null || $path === ''
+            ? $modelClass
+            : ModelService::getClassFromRelationship($modelClass, $path);
+
+        if ($owner === null) {
+            return [];
+        }
+
+        return $this->displayableOptions["{$modelClass}:{$path}"] ??= (function () use ($modelClass, $path, $owner): array {
+            $options = $this->fieldOptionsFor($modelClass, $path);
+
+            return array_intersect_key($options, array_flip(FallbackSourceDisplay::displayableFields($owner, array_keys($options))));
+        })();
     }
 
     private function fieldOptionsFor(?string $modelClass, mixed $relationship): array
@@ -427,9 +466,9 @@ class FallbackConfigAction
             // A brand-new fallback column carries a generated `fb_<hash>` field
             // name, which is an internal id rather than a real column — seeding
             // it as the first source would offer the user nonsense. Only seed
-            // when the column was promoted from a real field.
+            // when the column was promoted from a real field a fallback can show.
             $currentField = (string) $get('field');
-            $seedField = str_starts_with($currentField, 'fb_') ? null : $currentField;
+            $seedField = array_key_exists($currentField, $this->displayableOptionsFor($this->getModelClass($get), null)) ? $currentField : null;
 
             return [
                 'sources' => [

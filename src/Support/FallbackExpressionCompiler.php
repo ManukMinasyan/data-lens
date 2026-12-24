@@ -20,6 +20,7 @@ use Throwable;
  * is not NULL wins. When treatBlankAsMissing is set, text sources are wrapped
  * in NULLIF(TRIM(x), '') so that an empty string counts as missing — which is
  * what "blank" means to a report reader, and what plain COALESCE does not do.
+ * In a text column each source also shows its label, see FallbackSourceDisplay.
  */
 class FallbackExpressionCompiler
 {
@@ -49,6 +50,10 @@ class FallbackExpressionCompiler
                 continue;
             }
 
+            if (! $source->isLiteral() && self::isTextual($outputType)) {
+                $branch = self::withLabels($branch, $source, $baseModel, $driver);
+            }
+
             $sql = self::applyBlankHandling($branch->sql, $source, $definition, $outputType, $driver);
 
             $branches[] = $sql;
@@ -69,6 +74,14 @@ class FallbackExpressionCompiler
         }
 
         return new CompiledExpression('COALESCE(' . implode(', ', $branches) . ')', $bindings);
+    }
+
+    /**
+     * True when a fallback over this field shows the same thing a normal column on the model does.
+     */
+    public static function canDisplaySource(string $modelClass, string $field): bool
+    {
+        return FallbackSourceDisplay::displayableFields($modelClass, [$field]) !== [];
     }
 
     /**
@@ -96,7 +109,7 @@ class FallbackExpressionCompiler
     private static function compileSource(FallbackSourceData $source, Model $baseModel): ?CompiledExpression
     {
         if ($source->isLiteral()) {
-            if ($source->literal === null || $source->literal === '') {
+            if (trim((string) $source->literal) === '') {
                 return null;
             }
 
@@ -162,19 +175,47 @@ class FallbackExpressionCompiler
             return null;
         }
 
+        $sql = self::virtualColumnSql($baseModel, (string) $source->field);
+
+        return $sql === null ? null : new CompiledExpression("({$sql})");
+    }
+
+    /**
+     * @internal
+     */
+    public static function virtualColumnSql(Model $model, string $field): ?string
+    {
         try {
-            $definition = ModelService::getVirtualColumnDefinitions($baseModel::class)[ModelService::getVirtualColumnKey((string) $source->field)] ?? null;
-            $sql = trim((string) $definition?->toSql($baseModel->getTable()));
+            $definition = ModelService::getVirtualColumnDefinitions($model::class)[ModelService::getVirtualColumnKey($field)] ?? null;
+            $sql = trim((string) $definition?->toSql($model->getTable()));
         } catch (Throwable $e) {
             Log::warning('DataLens: could not compile virtual column fallback source', [
-                'field' => $source->field,
+                'field' => $field,
                 'error' => $e->getMessage(),
             ]);
 
             return null;
         }
 
-        return $sql === '' ? null : new CompiledExpression("({$sql})");
+        return $sql === '' ? null : $sql;
+    }
+
+    private static function withLabels(CompiledExpression $branch, FallbackSourceData $source, Model $baseModel, string $driver): CompiledExpression
+    {
+        $ownerClass = blank($source->relationship)
+            ? $baseModel::class
+            : ModelService::getClassFromRelationship($baseModel, $source->relationship);
+
+        if ($ownerClass === null) {
+            return $branch;
+        }
+
+        return FallbackSourceDisplay::withLabels(
+            $branch,
+            blank($source->relationship) ? $baseModel : app($ownerClass),
+            (string) $source->field,
+            isPostgres: $driver === self::DRIVER_PGSQL,
+        );
     }
 
     /**
