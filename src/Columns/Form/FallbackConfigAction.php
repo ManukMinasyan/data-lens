@@ -22,8 +22,12 @@ use Padmission\DataLens\Data\FallbackSourceData;
 use Padmission\DataLens\Enums\ColumnClassification;
 use Padmission\DataLens\Enums\FallbackSourceType;
 use Padmission\DataLens\Services\ModelService;
+use Padmission\DataLens\Support\CompiledExpression;
 use Padmission\DataLens\Support\FallbackExpressionCompiler;
+use Padmission\DataLens\Support\ModelLabelResolver;
 use Padmission\DataLens\Support\MorphTargetResolver;
+use Padmission\DataLens\Support\RelationColumnExpressionCompiler;
+use Padmission\DataLens\Support\RelationshipPathSegment;
 
 class FallbackConfigAction
 {
@@ -57,7 +61,7 @@ class FallbackConfigAction
         return $action
             ->modalHeading(__('data-lens::data-lens.columns.fallback.heading'))
             ->modalDescription(__('data-lens::data-lens.columns.fallback.description'))
-            ->modalWidth('3xl')
+            ->modalWidth('5xl')
             ->visible(fn (Get $get): bool => $this->getEffectiveClassification($get) === ColumnClassification::FALLBACK->value)
             ->schema(fn (Get $get): array => $this->getFormSchema($get))
             ->fillForm(fn (Get $get): array => $this->getMountData($get))
@@ -101,6 +105,8 @@ class FallbackConfigAction
     {
         $modelClass = $this->getModelClass($get);
         $relationshipOptions = $this->getRelationshipOptions($modelClass);
+        $savedPaths = $this->savedPaths($get);
+        $relationshipConfigAction = $this->relationshipConfigAction($modelClass);
 
         return [
             Repeater::make('sources')
@@ -124,6 +130,7 @@ class FallbackConfigAction
                         ->options(FallbackSourceType::class)
                         ->default(FallbackSourceType::COLUMN->value)
                         ->selectablePlaceholder(false)
+                        ->columnSpan(['lg' => 2])
                         ->live(),
 
                     // Only to-one relations are offered. Reading a column off a
@@ -133,13 +140,25 @@ class FallbackConfigAction
                         ->label(__('data-lens::data-lens.columns.fallback.source_relationship'))
                         ->placeholder(__('data-lens::data-lens.columns.fallback.source_relationship_placeholder'))
                         ->options($relationshipOptions)
+                        ->getOptionLabelUsing(fn (mixed $value): string => RelationshipPathSegment::shortLabel((string) $value))
+                        ->helperText(fn (Get $get): ?string => filled($get('relationship'))
+                            ? __('data-lens::data-lens.columns.selected_relationship', ['relationship' => RelationshipPathSegment::describe($get('relationship'))])
+                            : null)
+                        ->suffixAction($relationshipConfigAction->build())
+                        ->columnSpan(['lg' => 5])
                         ->searchable()
                         ->live()
                         ->visible(fn (Get $get): bool => ! $this->isLiteralType($get('type')) && $relationshipOptions !== [])
                         ->validationMessages(['in' => __('data-lens::data-lens.validation.invalid_relationship')])
-                        ->rule(fn (): Closure => function (string $attribute, mixed $value, Closure $fail) use ($modelClass): void {
-                            if ($modelClass !== null && is_string($value) && $value !== '' && ! ModelService::isRelationshipAllowed($modelClass, $value)) {
-                                $fail(__('data-lens::data-lens.validation.invalid_relationship'));
+                        ->rule(fn (): Closure => function (string $attribute, mixed $value, Closure $fail) use ($modelClass, $savedPaths): void {
+                            $error = match (true) {
+                                $modelClass === null || blank($value) => null,
+                                is_string($value) => $this->pathError($modelClass, $value, $savedPaths),
+                                default => __('data-lens::data-lens.validation.invalid_relationship'),
+                            };
+
+                            if ($error !== null) {
+                                $fail($error);
                             }
                         })
                         ->afterStateUpdated(fn (Set $set): mixed => $set('field', null)),
@@ -147,24 +166,26 @@ class FallbackConfigAction
                     Select::make('field')
                         ->label(__('data-lens::data-lens.columns.fallback.source_field'))
                         ->options(fn (Get $get): array => $this->getSourceFieldOptions($get, $modelClass))
+                        ->columnSpan(['lg' => $relationshipOptions === [] ? 10 : 5])
                         ->searchable()
                         ->visible(fn (Get $get): bool => ! $this->isLiteralType($get('type')))
                         ->required(fn (Get $get): bool => ! $this->isLiteralType($get('type')))
                         ->validationMessages(['in' => __('data-lens::data-lens.validation.invalid_field')])
                         // The relationship select is hidden, and so never validated, once no relationship is offered.
-                        ->rule(fn (Get $get): Closure => function (string $attribute, mixed $value, Closure $fail) use ($get, $modelClass): void {
+                        ->rule(fn (Get $get): Closure => function (string $attribute, mixed $value, Closure $fail) use ($get, $modelClass, $savedPaths): void {
                             if ($modelClass !== null && is_string($value) && $value !== '') {
-                                $this->validateSource($modelClass, $get('relationship'), $value, $fail);
+                                $this->validateSource($modelClass, $get('relationship'), $value, $savedPaths, $fail);
                             }
                         }),
 
                     TextInput::make('literal')
                         ->label(__('data-lens::data-lens.columns.fallback.source_literal'))
                         ->placeholder(__('data-lens::data-lens.columns.fallback.source_literal_placeholder'))
+                        ->columnSpan(['lg' => 10])
                         ->visible(fn (Get $get): bool => $this->isLiteralType($get('type')))
                         ->required(fn (Get $get): bool => $this->isLiteralType($get('type'))),
                 ])
-                ->columns(4)
+                ->columns(['lg' => 12])
                 ->live(),
 
             Toggle::make('treat_blank_as_missing')
@@ -255,11 +276,67 @@ class FallbackConfigAction
             $label = $fieldOptions[$field] ?? $field;
 
             $parts[] = $relationship
-                ? ($relationshipOptions[$relationship] ?? $relationship) . '.' . $label
+                ? $this->describePath($relationship, $relationshipOptions) . '.' . $label
                 : $label;
         }
 
         return $parts;
+    }
+
+    /**
+     * @param  array<string, string>  $relationshipOptions
+     */
+    private function describePath(string $relationship, array $relationshipOptions): string
+    {
+        if (isset($relationshipOptions[$relationship])) {
+            return $relationshipOptions[$relationship];
+        }
+
+        return collect(RelationshipPathSegment::decodedPath($relationship))
+            ->map(fn (array $segment): string => ModelService::createLabelFromRelationship($segment[0])
+                . ($segment[1] === null ? '' : ' → ' . ModelLabelResolver::singular($segment[1])))
+            ->implode('.');
+    }
+
+    private function relationshipConfigAction(?string $modelClass): RelationshipConfigAction
+    {
+        return new RelationshipConfigAction($modelClass, onlyToOne: true, dependentFields: ['field']);
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function savedPaths(Get $get): array
+    {
+        return collect($get('fallback')['sources'] ?? [])
+            ->pluck('relationship')
+            ->filter(fn (mixed $path): bool => is_string($path) && $path !== '')
+            ->values()
+            ->all();
+    }
+
+    /**
+     * @param  array<int, string>  $savedPaths
+     */
+    private function pathError(string $modelClass, string $path, array $savedPaths): ?string
+    {
+        if (! ModelService::isRelationshipAllowed($modelClass, $path) || ! ModelService::isToOnePath($modelClass, $path)) {
+            return __('data-lens::data-lens.validation.invalid_relationship');
+        }
+
+        // A path saved under a higher limit, or before its relation changed, stays as it is
+        // until someone picks another one.
+        if (in_array($path, $savedPaths, true)) {
+            return null;
+        }
+
+        if (RelationshipConfigAction::exceedsMaxDepth($path)) {
+            return __('data-lens::data-lens.validation.relationship_too_deep', ['depth' => RelationshipConfigAction::maxDepth()]);
+        }
+
+        return RelationColumnExpressionCompiler::compileKey(app($modelClass), $path) instanceof CompiledExpression
+            ? null
+            : __('data-lens::data-lens.validation.unreadable_relationship');
     }
 
     private function getModelClass(Get $get): ?string
@@ -294,10 +371,18 @@ class FallbackConfigAction
             return [];
         }
 
-        return ModelService::getModelFields($relatedModel);
+        // A related model's virtual columns cannot be compiled, see FallbackExpressionCompiler.
+        return array_filter(
+            ModelService::getModelFields($relatedModel),
+            fn (string $field): bool => ! ModelService::isVirtualColumn($field),
+            ARRAY_FILTER_USE_KEY,
+        );
     }
 
-    private function validateSource(string $modelClass, mixed $relationship, string $field, Closure $fail): void
+    /**
+     * @param  array<int, string>  $savedPaths
+     */
+    private function validateSource(string $modelClass, mixed $relationship, string $field, array $savedPaths, Closure $fail): void
     {
         if (! is_string($relationship) || $relationship === '') {
             if (! ModelService::isFieldAllowed($modelClass, $field)) {
@@ -307,15 +392,17 @@ class FallbackConfigAction
             return;
         }
 
-        if (! ModelService::isRelationshipAllowed($modelClass, $relationship)) {
-            $fail(__('data-lens::data-lens.validation.invalid_relationship'));
+        $pathError = $this->pathError($modelClass, $relationship, $savedPaths);
+
+        if ($pathError !== null) {
+            $fail($pathError);
 
             return;
         }
 
         $relatedModel = ModelService::getClassFromRelationship($modelClass, $relationship);
 
-        if ($relatedModel === null || ! ModelService::isFieldAllowed($relatedModel, $field)) {
+        if ($relatedModel === null || ModelService::isVirtualColumn($field) || ! ModelService::isFieldAllowed($relatedModel, $field)) {
             $fail(__('data-lens::data-lens.validation.invalid_field'));
         }
     }
@@ -430,7 +517,7 @@ class FallbackConfigAction
 
         $described = array_map(
             fn (FallbackSourceData $source): string => $source->relationship
-                ? $source->relationship . '.' . $source->field
+                ? $this->describePath($source->relationship, []) . '.' . $source->field
                 : (string) $source->field,
             $unresolvable,
         );
