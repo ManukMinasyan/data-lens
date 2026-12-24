@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **Fallback columns show labels instead of stored keys.** This changes what saved reports show. In a text or badge column, an enum source now shows its label ("In Progress", not `in_progress`), a true/false cast or a custom field toggle or checkbox shows Yes or No, and a single choice custom field shows the option's name instead of its id. Exports, the API, search and summaries use the same text, so update a filter, saved search or integration that looks for the stored key. An option that was removed counts as missing, so the next source is used. Number, date and money columns are unchanged, and a fallback badge keeps its neutral color.
 
-- **Fields a fallback can't show properly are no longer offered as sources**: encrypted and array casts, fields with an accessor, and encrypted, multiple choice or lookup custom fields. Saved ones are kept. A field with a custom class cast is still offered, and shows its stored value.
+- **Fields a fallback can't show properly are no longer offered as sources**: encrypted and array casts, fields encrypted by `spatie/laravel-ciphersweet`, fields with an accessor, and encrypted, multiple choice or lookup custom fields. Saved ones are kept. A field with a custom class cast is still offered, and shows its stored value.
 
 - **A fallback constant made only of spaces is ignored**, like an empty one.
 
