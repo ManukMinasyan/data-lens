@@ -12,6 +12,7 @@ use Padmission\DataLens\Contracts\FilterAllowlist;
 use Padmission\DataLens\Data\CalculatedFieldExpression;
 use Padmission\DataLens\Data\ColumnData;
 use Padmission\DataLens\Data\FallbackDefinition;
+use Padmission\DataLens\Data\FallbackSourceData;
 use Padmission\DataLens\Data\Summaries\SummaryConfigurationData;
 use Padmission\DataLens\DataLens;
 use Padmission\DataLens\Enums\AggregateFunction;
@@ -22,6 +23,8 @@ use Padmission\DataLens\Models\CustomReport;
 use Padmission\DataLens\Services\ModelService;
 use Padmission\DataLens\Services\ReportDataService;
 use Padmission\DataLens\Services\SummaryDataService;
+use Padmission\DataLens\Support\FallbackColumnNaming;
+use Padmission\DataLens\Support\FallbackExpressionCompiler;
 use Padmission\DataLens\Support\ModelLabelResolver;
 use Padmission\DataLens\Support\RelationshipPathSegment;
 use Throwable;
@@ -91,6 +94,8 @@ class ReportDefinitionValidator
 
     private function assertColumnsListed(ReportDefinition $definition, FilterAllowlist $allowlist): void
     {
+        $fallbacks = [];
+
         foreach ($definition->columns as $column) {
             $label = $this->labelOf($column);
 
@@ -98,18 +103,99 @@ class ReportDefinitionValidator
                 throw $this->error('calculated_column_not_allowed', ['label' => $label]);
             }
 
-            if ($column->classification === ColumnClassification::FALLBACK || $column->fallback !== null) {
-                throw $this->error('fallback_column_not_allowed', ['label' => $label]);
-            }
-
             if (filled($column->settings?->aggregateFilters)) {
                 throw $this->error('filtered_column_not_allowed', ['label' => $label]);
+            }
+
+            if ($this->isFallback($column)) {
+                $this->assertFallbackListed($column, $label, $allowlist);
+
+                // Two different fallbacks under one name select under one SQL alias, so both would show the last one.
+                $name = FallbackColumnNaming::alias($column);
+
+                if (isset($fallbacks[$name]) && $fallbacks[$name] !== [$column->type, $column->fallback?->toArray()]) {
+                    throw $this->error('fallback_name_repeated', ['label' => $label]);
+                }
+
+                $fallbacks[$name] = [$column->type, $column->fallback?->toArray()];
+
+                continue;
             }
 
             if (! $this->isFieldListed((string) $column->relationship, $column->field, $allowlist, $this->countsByKey($column))) {
                 throw $this->error('column_not_allowed', ['label' => $label]);
             }
         }
+    }
+
+    // The report editor reads the classification from settings, so a column that is a fallback in
+    // any one place is held to the fallback rules.
+    private function isFallback(ColumnData $column): bool
+    {
+        return $column->fallback instanceof FallbackDefinition
+            || in_array(ColumnClassification::FALLBACK, [$column->classification, $column->settings?->classification], true);
+    }
+
+    private function assertFallbackListed(ColumnData $column, string $label, FilterAllowlist $allowlist): void
+    {
+        $settingsClassification = $column->settings?->classification;
+
+        if (! $column->fallback instanceof FallbackDefinition
+            || $column->classification !== ColumnClassification::FALLBACK
+            || ($settingsClassification instanceof ColumnClassification && $settingsClassification !== ColumnClassification::FALLBACK)
+            || $column->aggregateFunction instanceof AggregateFunction
+            || filled($column->relationship)
+            || blank($column->field)) {
+            throw $this->error('fallback_column_invalid', ['label' => $label]);
+        }
+
+        $usable = 0;
+
+        foreach ($column->fallback->sources as $source) {
+            if (blank($source->isLiteral() ? $source->literal : $source->field)) {
+                continue;
+            }
+
+            $usable++;
+
+            if (! $source->isLiteral()) {
+                $this->assertFallbackSourceListed($source, $label, $allowlist);
+            }
+        }
+
+        if ($usable < 2) {
+            throw $this->error('fallback_needs_two_sources', ['label' => $label]);
+        }
+
+        $unresolvable = FallbackExpressionCompiler::unresolvableSources($column->fallback, app($allowlist->model()));
+
+        if ($unresolvable !== []) {
+            throw $this->error('fallback_source_unreadable', ['label' => $label, 'source' => $this->nameOfSource($unresolvable[0])]);
+        }
+    }
+
+    private function assertFallbackSourceListed(FallbackSourceData $source, string $label, FilterAllowlist $allowlist): void
+    {
+        $relationship = (string) $source->relationship;
+
+        if (! $this->isFieldListed($relationship, (string) $source->field, $allowlist, mayCountKey: false)) {
+            throw $this->error('fallback_source_not_allowed', ['label' => $label, 'source' => $this->nameOfSource($source)]);
+        }
+
+        if ($relationship !== '' && ! ModelService::isToOnePath($allowlist->model(), $relationship)) {
+            throw $this->error('fallback_source_to_many', ['label' => $label, 'source' => $this->nameOfSource($source)]);
+        }
+    }
+
+    private function nameOfSource(FallbackSourceData $source): string
+    {
+        $field = blank($source->field)
+            ? __('data-lens::data-lens.builder.errors.empty_source')
+            : $this->humanize($source->field);
+
+        return blank($source->relationship)
+            ? $field
+            : $this->humanize(RelationshipPathSegment::relationOnlyPath($source->relationship)) . ' ' . $field;
     }
 
     private function existsOnlyInReport(ColumnData $column): bool
@@ -159,6 +245,10 @@ class ReportDefinitionValidator
                         continue;
                     }
 
+                    if (ModelService::isVirtualColumn($source->field) && ! $this->isOwnVirtualColumn($definition->dataModel, $source)) {
+                        throw $this->error('fallback_source_unreadable', ['label' => $this->labelOf($column), 'source' => $this->nameOfSource($source)]);
+                    }
+
                     if ($source->relationship !== null && $source->relationship !== '') {
                         if (! ModelService::isRelationshipAllowed($definition->dataModel, $source->relationship)) {
                             throw $this->error('column_missing', ['label' => $this->labelOf($column)]);
@@ -196,6 +286,12 @@ class ReportDefinitionValidator
                 throw $this->error('column_missing', ['label' => $this->labelOf($column)]);
             }
         }
+    }
+
+    private function isOwnVirtualColumn(string $dataModel, FallbackSourceData $source): bool
+    {
+        return blank($source->relationship)
+            && array_key_exists(ModelService::getVirtualColumnKey((string) $source->field), ModelService::getVirtualColumnDefinitions($dataModel));
     }
 
     private function assertFiltersListed(ReportDefinition $definition, FilterAllowlist $allowlist): void

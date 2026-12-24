@@ -4,6 +4,22 @@ All notable changes to `padmission/data-lens` are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Fallback columns reach nested relationships.** Each source in the Configure Fallback Sources window now has the same link button as a normal column, so a source can follow a path of single related records, such as an order's customer's company, up to `data-lens.columns.max_relationship_depth` levels. Only relationships that lead to one record are offered. A saved source deeper than the limit keeps working and is kept when you save.
+
+- **The report builder API accepts fallback columns under an allowlist.** `ReportDefinitionValidator`, `ReportWriter::createDraft()` and `ReportWriter::apply()` used to refuse every fallback column when you passed a `FilterAllowlist`. They now check each source the way they check a normal column, and refuse an incomplete column with its own message. See "Fallback Columns" in the Report Builder API docs. The `builder.errors.fallback_column_not_allowed` translation key is gone.
+
+- **Virtual columns work as fallback sources** on the report's own model. Before, a report with one failed to run. A related model's virtual columns are no longer offered as a source, and the builder API refuses them.
+
+### Fixed
+
+- **One-of-many and has-one-through relationships work inside a longer path.** A fallback source or calculated column that read through a relation such as `latestOfMany()` in a path of two or more levels showed a blank. It now shows the value from the record the relation picks. A one-of-many relation from a table to itself now picks the right record too.
+
+- **A custom field read through a relationship in a fallback column comes from the right record.** It ignored one-of-many rules, ordering, conditions and soft deletes on the way there.
+
 ## [4.0.0] - 2026-12-23
 
 The first open-source release. It includes every change since 3.4.2, among them the 3.5 to 3.9 releases that shipped privately. See the upgrade guide for the breaking changes.
