@@ -7,6 +7,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Facades\DB;
 use Padmission\DataLens\Data\FallbackDefinition;
 use Padmission\DataLens\Enums\ColumnType;
 use Padmission\DataLens\Support\FallbackExpressionCompiler;
@@ -48,11 +50,43 @@ class RelationStateUser extends User
         return $this->hasOne(RelationStateContact::class, 'user_id')->whereRaw("contacts.name = 'First'")->orderByRaw('id desc');
     }
 
+    public function rawFilteredContact(): HasOne
+    {
+        return $this->hasOne(RelationStateContact::class, 'user_id')->whereRaw("contacts.name <> 'zz'")->orderByRaw('contacts.id desc');
+    }
+
+    public function rawInsideExistsContact(): HasOne
+    {
+        return $this->hasOne(RelationStateContact::class, 'user_id')
+            ->whereHas('owner', fn (Builder $query): Builder => $query->whereRaw("users.name <> 'zz' and contacts.name = 'Second'"));
+    }
+
+    public function expressionContact(): HasOne
+    {
+        return $this->hasOne(RelationStateContact::class, 'user_id')->where(DB::raw('lower(contacts.name)'), 'second');
+    }
+
+    public function rawScopedContact(): HasOne
+    {
+        return $this->hasOne(RelationStateRawContact::class, 'user_id');
+    }
+
+    public function selfJoinedLatestContact(): HasOne
+    {
+        return $this->hasOne(RelationStateContact::class, 'user_id')->latestOfMany()->join('users', 'users.id', '=', 'contacts.user_id')->select('contacts.*');
+    }
+
+    public function havingContact(): HasOne
+    {
+        return $this->hasOne(RelationStateContact::class, 'user_id')->having('name', 'First');
+    }
+
     public function joinedLatestContact(): HasOne
     {
         return $this->hasOne(RelationStateContact::class, 'user_id')->latestOfMany()
             ->join('users as owners', 'owners.id', '=', 'contacts.user_id')
-            ->where('owners.name', 'like', 'User%');
+            ->where('owners.name', 'like', 'User%')
+            ->select('contacts.*');
     }
 
     public function secondLatestContact(): HasOne
@@ -88,6 +122,21 @@ class RelationStateContact extends Contact
         return $this->belongsTo(self::class, 'parent_id');
     }
 
+    public function rawOwner(): BelongsTo
+    {
+        return $this->belongsTo(RelationStateUser::class, 'user_id')->whereRaw("users.name <> 'User A'");
+    }
+
+    public function rawAbove(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'parent_id')->whereRaw("contacts.name <> 'Root A'");
+    }
+
+    public function rawChild(): HasOne
+    {
+        return $this->hasOne(self::class, 'parent_id')->whereRaw("contacts.name = 'First'");
+    }
+
     public function anyPost(): BelongsTo
     {
         return $this->belongsTo(RelationStatePost::class, 'parent_id')->withTrashed();
@@ -101,6 +150,16 @@ class RelationStateContact extends Contact
     public function payable(): BelongsTo
     {
         return $this->belongsTo(RelationStatePayable::class, 'parent_id');
+    }
+}
+
+class RelationStateRawContact extends RelationStateContact
+{
+    protected $table = 'contacts';
+
+    protected static function booted(): void
+    {
+        static::addGlobalScope('raw', fn (Builder $query): Builder => $query->whereRaw("contacts.name = 'Second'"));
     }
 }
 
@@ -139,10 +198,22 @@ class RelationStatePayable extends Payable
         return $this->morphTo('trashedPost', 'payeeable_type', 'payeeable_id')->withTrashed();
     }
 
+    public function unscopedTarget(): MorphTo
+    {
+        return $this->morphTo('unscopedTarget', 'payeeable_type', 'payeeable_id')->withoutGlobalScope('raw');
+    }
+
+    public function filteredTarget(): MorphTo
+    {
+        return $this->morphTo('filteredTarget', 'payeeable_type', 'payeeable_id')->where('name', '<>', 'hidden');
+    }
+
     public static function dataLensMorphTargets(): array
     {
         return [
             'payeeable' => [PayableTargetA::class, RelationStateRawTarget::class],
+            'unscopedTarget' => [RelationStateRawTarget::class],
+            'filteredTarget' => [RelationStateRawTarget::class],
             'trashedPost' => [RelationStatePost::class],
         ];
     }
@@ -157,7 +228,9 @@ class RelationStateRawTarget extends PayableTargetA
 
     protected static function booted(): void
     {
-        static::addGlobalScope('raw', fn (Builder $query): Builder => $query->whereRaw("{$query->getModel()->getTable()}.name <> ''"));
+        static::addGlobalScope('raw', fn (Builder $query): Builder => $query
+            ->whereRaw("{$query->getModel()->getTable()}.name <> '' and {$query->getModel()->getTable()}.email <> 'hidden@example.test'")
+            ->whereExists(fn ($exists) => $exists->selectRaw('1')->from('users')->whereRaw("{$query->getModel()->getTable()}.name <> users.name")));
     }
 }
 
@@ -168,8 +241,9 @@ class RelationStateCountry extends Country
     public function joinedContact(): HasOneThrough
     {
         return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'country_id', 'user_id')
-            ->join('posts', 'posts.user_id', '=', 'users.id')
-            ->where('posts.title', 'P');
+            ->join('countries as homes', fn (JoinClause $join) => $join->on('homes.id', '=', 'users.country_id')->where('homes.code', 'B'))
+            ->where('contacts.name', 'Second')
+            ->select('contacts.*');
     }
 }
 
@@ -218,25 +292,71 @@ it('reads the row Eloquent resolves through a relation with its own conditions o
     'global scope that selects, then on' => 'owner.latestSelectingContact.owner',
     'global scope that orders too' => 'owner.lastByNameContact',
     'global scope that orders too, then on' => 'owner.lastByNameContact.above',
+    'raw SQL inside whereHas' => 'owner.rawInsideExistsContact',
+    'raw SQL inside whereHas, then on' => 'owner.rawInsideExistsContact.above',
+    'expression' => 'owner.expressionContact',
+    'raw global scope' => 'owner.rawScopedContact',
+    'raw belongs to' => 'rawOwner',
+    'raw belongs to, then on' => 'rawOwner.newestContact',
+    'raw belongs to its own table' => 'rawAbove',
+    'raw has one on its own table' => 'rawChild',
+    'raw has one on its own table, then on' => 'above.rawChild.owner',
+    'extra join on a one-of-many' => 'owner.joinedLatestContact',
+    'offset on a one-of-many' => 'owner.newestContact.owner.secondContact',
+    'offset in the middle' => 'owner.secondContact.above',
 ]);
 
-it('reads the row Eloquent resolves when the ordered relation comes first', function (string $path): void {
+it('reads the row Eloquent resolves when the relation comes first', function (string $path): void {
     seedRelationState();
 
     expectSameRowsAsEloquent(RelationStateUser::class, $path, 'name');
-})->with(['newestContact.above', 'lastByNameContact', 'latestSelectingContact']);
+})->with([
+    'newestContact.above', 'lastByNameContact', 'latestSelectingContact', 'rawContact', 'rawFilteredContact',
+    'rawFilteredContact.owner', 'rawInsideExistsContact', 'expressionContact', 'rawScopedContact', 'joinedLatestContact',
+    'selfJoinedLatestContact', 'selfJoinedLatestContact.owner', 'secondContact',
+]);
 
 it('refuses a relation whose extra state would be lost', function (string $model, string $path): void {
     expect(RelationColumnExpressionCompiler::compile(new $model, $path, 'name'))->toBeNull()
         ->and(RelationColumnExpressionCompiler::compileKey(new $model, $path))->toBeNull();
 })->with([
-    'join on a one-of-many' => [RelationStateContact::class, 'owner.joinedLatestContact'],
-    'join on a one-of-many, alone' => [RelationStateUser::class, 'joinedLatestContact'],
-    'join on a through relation' => [RelationStateCountry::class, 'joinedContact'],
-    'offset on a one-of-many' => [RelationStateContact::class, 'owner.secondLatestContact'],
-    'offset on an ordered relation' => [RelationStateUser::class, 'secondContact'],
-    'raw SQL on a morph target' => [RelationStateContact::class, 'payable.payeeable@' . RelationStateRawTarget::class],
-    'offset in the middle' => [RelationStateContact::class, 'owner.secondContact.above'],
+    'having' => [RelationStateContact::class, 'owner.havingContact'],
+    'having on the first relation' => [RelationStateUser::class, 'havingContact'],
+]);
+
+it('reads the row Eloquent resolves through a has-one-through with an extra join', function (): void {
+    seedRelationState();
+
+    expectSameRowsAsEloquent(RelationStateCountry::class, 'joinedContact', 'name');
+});
+
+it('finds nothing past the one row of a one-of-many', function (): void {
+    seedRelationState();
+    $compiled = RelationColumnExpressionCompiler::compile(new RelationStateUser, 'secondLatestContact', 'name');
+
+    expect(RelationStateUser::query()->selectRaw("{$compiled->sql} as resolved", $compiled->bindings)->pluck('resolved')->filter()->all())->toBe([])
+        ->and(RelationStateUser::query()->get()->pluck('secondLatestContact')->filter()->all())->toBe([]);
+});
+
+it('applies raw SQL, conditions and removed scopes of a morph target', function (string $relation, array $expected): void {
+    foreach (['shown', 'hidden'] as $name) {
+        $target = RelationStateRawTarget::create(['name' => $name, 'email' => "{$name}@example.test"]);
+        $payable = RelationStatePayable::create(['amount' => 1, 'payeeable_type' => RelationStateRawTarget::class, 'payeeable_id' => $target->id]);
+        RelationStateContact::create(['name' => $name, 'parent_id' => $payable->id]);
+    }
+
+    User::factory()->create();
+
+    foreach ([RelationStatePayable::class => $relation, RelationStateContact::class => "payable.{$relation}"] as $model => $path) {
+        $compiled = RelationColumnExpressionCompiler::compile(new $model, $path . '@' . RelationStateRawTarget::class, 'name');
+        $rows = $model::query()->select('*')->selectRaw("{$compiled->sql} as resolved", $compiled->bindings)->get();
+
+        expect($rows->pluck('resolved')->all())->toBe($expected)
+            ->and($rows->map(fn ($row): ?string => data_get($row, "{$path}.name"))->all())->toBe($expected);
+    }
+})->with([
+    'raw global scope' => ['filteredTarget', ['shown', null]],
+    'removed scope' => ['unscopedTarget', ['shown', 'hidden']],
 ]);
 
 it('follows a custom owner key on a morph relation', function (string $model, string $path, string $accessPath): void {

@@ -226,7 +226,7 @@ class FallbackFormPost extends Post
 
     public function secondPost(): HasOne
     {
-        return $this->hasOne(Post::class, 'user_id', 'user_id')->orderBy('id')->skip(1);
+        return $this->hasOne(Post::class, 'user_id', 'user_id')->having('title', 'x');
     }
 }
 
