@@ -353,6 +353,13 @@ class RelationStateCountry extends Country
         return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'former_users.country_id', 'user_id');
     }
 
+    public function joinedTableKeyContact(): HasOneThrough
+    {
+        return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'homes.id', 'user_id')
+            ->join('countries as homes', 'homes.id', '=', 'users.country_id')
+            ->select('contacts.*');
+    }
+
     public function joinedContact(): HasOneThrough
     {
         return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'country_id', 'user_id')
@@ -451,6 +458,7 @@ it('reads the row Eloquent resolves through a has-one-through', function (string
 })->with([
     'with an extra join' => 'joinedContact',
     'with keys that name their table' => 'qualifiedKeysContact',
+    'with a key on a table it joins itself' => 'joinedTableKeyContact',
 ]);
 
 it('reads the row Eloquent resolves through more than one table', function (string $model, string $path): void {
