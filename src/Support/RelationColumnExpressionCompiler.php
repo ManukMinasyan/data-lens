@@ -939,13 +939,13 @@ class RelationColumnExpressionCompiler
                 [$currentModel, $relation->getLocalKeyName()],
                 [$relatedModel, $relation->getForeignKeyName()],
             ],
-            // A subclass or an extra join can cross more tables, and a key can belong to any of them.
+            // A subclass can cross more tables, and a key that names its table can belong to any joined one.
             $relation::class === HasOneThrough::class => array_filter([
                 [$currentModel, $relation->getLocalKeyName()],
-                [$relation->getParent(), Str::chopStart($relation->getFirstKeyName(), "{$relation->getParent()->getTable()}.")],
-                [$relation->getParent(), Str::chopStart($relation->getSecondLocalKeyName(), "{$relation->getParent()->getTable()}.")],
-                [$relatedModel, Str::chopStart($relation->getForeignKeyName(), "{$relatedModel->getTable()}.")],
-            ], fn (array $key): bool => ! str_contains($key[1], '.') || count($relation->getQuery()->getQuery()->joins ?? []) < 2),
+                [$relation->getParent(), $relation->getFirstKeyName()],
+                [$relation->getParent(), $relation->getSecondLocalKeyName()],
+                [$relatedModel, $relation->getForeignKeyName()],
+            ], fn (array $key): bool => ! str_contains($key[1], '.')),
             default => [],
         };
 

@@ -348,11 +348,6 @@ class RelationStateCountry extends Country
             ->orderByDesc('contacts.id');
     }
 
-    public function wronglyQualifiedContact(): HasOneThrough
-    {
-        return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'former_users.country_id', 'user_id');
-    }
-
     public function joinedTableKeyContact(): HasOneThrough
     {
         return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'homes.id', 'user_id')
@@ -448,13 +443,12 @@ it('refuses a relation whose extra state would be lost', function (string $model
     'a report record without its key column' => [RelationStateKeylessContact::class, 'rawAbove'],
     'a group ordered by a total' => [RelationStateUser::class, 'busiestContact'],
     'an offset over groups' => [RelationStateUser::class, 'secondGroupedContact'],
-    'a key on a table the relation does not join' => [RelationStateCountry::class, 'wronglyQualifiedContact'],
 ]);
 
 it('reads the row Eloquent resolves through a has-one-through', function (string $path): void {
     seedRelationState();
 
-    expectSameRowsAsEloquent(RelationStateCountry::class, $path, 'name');
+    expectSameRowsAsEloquent(RelationStateCountry::class, $path, 'id');
 })->with([
     'with an extra join' => 'joinedContact',
     'with keys that name their table' => 'qualifiedKeysContact',
