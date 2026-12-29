@@ -370,13 +370,16 @@ class RelationColumnExpressionCompiler
 
         $relationQuery = $relation->getQuery()->getQuery();
 
-        if (! self::hasOnlyExpressibleQueryState($relationQuery, $relation::class, 'relation', ['havings', 'unions'])) {
+        // Without its grouping a relation still gives the same first row, unless raw SQL orders
+        // it by a total or an offset skips groups.
+        $needsGroups = ! empty($relationQuery->offset)
+            || collect($relationQuery->orders)->contains(fn (array $order): bool => isset($order['sql']) || ($order['column'] ?? null) instanceof ExpressionContract);
+
+        if (! self::hasOnlyExpressibleQueryState($relationQuery, $relation::class, 'relation', ['havings', 'unions', ...$needsGroups ? ['groups'] : []])) {
             return null;
         }
 
         self::carryJoins($subQuery->getQuery(), $relationQuery, $relation);
-        $subQuery->getQuery()->groups = $relationQuery->groups;
-        $subQuery->getQuery()->addBinding($relationQuery->getRawBindings()['groupBy'], 'groupBy');
         $subQuery->getQuery()->offset = $relationQuery->offset;
 
         // mergeConstraintsFrom copies wheres only, so an ordered relation
@@ -939,9 +942,9 @@ class RelationColumnExpressionCompiler
             // A subclass can cross more tables, and its keys can belong to any of them.
             $relation::class === HasOneThrough::class => [
                 [$currentModel, $relation->getLocalKeyName()],
-                [$relation->getParent(), Str::afterLast($relation->getFirstKeyName(), '.')],
-                [$relation->getParent(), Str::afterLast($relation->getSecondLocalKeyName(), '.')],
-                [$relatedModel, Str::afterLast($relation->getForeignKeyName(), '.')],
+                [$relation->getParent(), Str::after($relation->getFirstKeyName(), "{$relation->getParent()->getTable()}.")],
+                [$relation->getParent(), Str::after($relation->getSecondLocalKeyName(), "{$relation->getParent()->getTable()}.")],
+                [$relatedModel, Str::after($relation->getForeignKeyName(), "{$relatedModel->getTable()}.")],
             ],
             default => [],
         };

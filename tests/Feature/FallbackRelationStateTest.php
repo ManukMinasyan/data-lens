@@ -153,6 +153,20 @@ class RelationStateUser extends User
             ->orderByRaw('count(children.id) desc')
             ->select('contacts.*');
     }
+
+    public function newestGroupedContact(): HasOne
+    {
+        return $this->hasOne(RelationStateContact::class, 'user_id')
+            ->join('users as owners', 'owners.id', '=', 'contacts.user_id')
+            ->select('contacts.*', 'contacts.id as contact_key')
+            ->groupBy('contact_key')
+            ->orderByDesc('contacts.id');
+    }
+
+    public function secondGroupedContact(): HasOne
+    {
+        return $this->newestGroupedContact()->offset(1);
+    }
 }
 
 class RelationStateContact extends Contact
@@ -334,6 +348,11 @@ class RelationStateCountry extends Country
             ->orderByDesc('contacts.id');
     }
 
+    public function wronglyQualifiedContact(): HasOneThrough
+    {
+        return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'posts.country_id', 'user_id');
+    }
+
     public function joinedContact(): HasOneThrough
     {
         return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'country_id', 'user_id')
@@ -409,7 +428,7 @@ it('reads the row Eloquent resolves when the relation comes first', function (st
 })->with([
     'newestContact.above', 'lastByNameContact', 'latestSelectingContact', 'rawContact', 'rawFilteredContact',
     'rawFilteredContact.owner', 'rawInsideExistsContact', 'expressionContact', 'rawScopedContact', 'joinedLatestContact',
-    'selfJoinedLatestContact', 'selfJoinedLatestContact.owner', 'secondContact',
+    'selfJoinedLatestContact', 'selfJoinedLatestContact.owner', 'secondContact', 'newestGroupedContact',
 ]);
 
 it('refuses a relation whose extra state would be lost', function (string $model, string $path): void {
@@ -420,6 +439,9 @@ it('refuses a relation whose extra state would be lost', function (string $model
     'having on the first relation' => [RelationStateUser::class, 'havingContact'],
     'a middle record without its key column' => [RelationStateUser::class, 'newestKeylessContact.owner'],
     'a report record without its key column' => [RelationStateKeylessContact::class, 'rawAbove'],
+    'a group ordered by a total' => [RelationStateUser::class, 'busiestContact'],
+    'an offset over groups' => [RelationStateUser::class, 'secondGroupedContact'],
+    'a key on a table the relation does not join' => [RelationStateCountry::class, 'wronglyQualifiedContact'],
 ]);
 
 it('reads the row Eloquent resolves through a has-one-through', function (string $path): void {
@@ -429,20 +451,6 @@ it('reads the row Eloquent resolves through a has-one-through', function (string
 })->with([
     'with an extra join' => 'joinedContact',
     'with keys that name their table' => 'qualifiedKeysContact',
-]);
-
-it('reads the row Eloquent resolves through a grouped relation', function (string $model, string $path): void {
-    seedRelationState();
-
-    foreach (RelationStateContact::query()->where('name', 'Second')->get() as $contact) {
-        RelationStateContact::create(['name' => 'Child', 'parent_id' => $contact->id]);
-    }
-
-    expectSameRowsAsEloquent($model, $path, 'name');
-})->with([
-    'alone' => [RelationStateUser::class, 'busiestContact'],
-    'then on' => [RelationStateUser::class, 'busiestContact.owner'],
-    'last' => [RelationStateContact::class, 'owner.busiestContact'],
 ]);
 
 it('reads the row Eloquent resolves through more than one table', function (string $model, string $path): void {
