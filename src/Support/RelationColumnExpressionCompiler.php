@@ -153,7 +153,7 @@ class RelationColumnExpressionCompiler
                     && (($subQuery === null && ! $hidesParent) || self::canStandUnderAlias($currentModel)))) {
                 $relatedField = self::readableField($relatedModel, $isLast ? $field : null);
 
-                if ($relatedField === null) {
+                if ($relatedField === null || (! $isLast && ! SchemaColumnInspector::tableHasColumn($relatedModel, $relatedField))) {
                     return null;
                 }
 
@@ -237,6 +237,11 @@ class RelationColumnExpressionCompiler
             // the same name, so the outer row is read again under an alias.
             $parentTable = self::BASE_ALIAS;
             $key = $currentModel->getKeyName();
+
+            if (! SchemaColumnInspector::tableHasColumn($currentModel, $key)) {
+                return null;
+            }
+
             $subQuery = $relatedModel->getConnection()
                 ->table($currentModel->getTable() . ' as ' . $parentTable)
                 ->whereColumn("{$parentTable}.{$key}", "{$currentModel->getTable()}.{$key}");
@@ -370,6 +375,8 @@ class RelationColumnExpressionCompiler
         }
 
         self::carryJoins($subQuery->getQuery(), $relationQuery, $relation);
+        $subQuery->getQuery()->groups = $relationQuery->groups;
+        $subQuery->getQuery()->addBinding($relationQuery->getRawBindings()['groupBy'], 'groupBy');
         $subQuery->getQuery()->offset = $relationQuery->offset;
 
         // mergeConstraintsFrom copies wheres only, so an ordered relation
@@ -921,32 +928,27 @@ class RelationColumnExpressionCompiler
     private static function hasStoredKeys(Model $currentModel, Relation $relation, Model $relatedModel): bool
     {
         $keys = match (true) {
-            $relation instanceof MorphTo => [
-                [$currentModel, $relation->getMorphType()],
+            $relation instanceof BelongsTo => [
                 [$currentModel, $relation->getForeignKeyName()],
                 [$relatedModel, $relation->getOwnerKeyName() ?? $relatedModel->getKeyName()],
             ],
-            $relation instanceof BelongsTo => [
-                [$currentModel, $relation->getForeignKeyName()],
-                [$relatedModel, $relation->getOwnerKeyName()],
-            ],
-            $relation instanceof MorphOne => [
-                [$currentModel, $relation->getLocalKeyName()],
-                [$relatedModel, $relation->getMorphType()],
-                [$relatedModel, $relation->getForeignKeyName()],
-            ],
-            $relation instanceof HasOne => [
+            $relation instanceof HasOne, $relation instanceof MorphOne => [
                 [$currentModel, $relation->getLocalKeyName()],
                 [$relatedModel, $relation->getForeignKeyName()],
             ],
-            $relation instanceof HasOneThrough => [
+            // A subclass can cross more tables, and its keys can belong to any of them.
+            $relation::class === HasOneThrough::class => [
                 [$currentModel, $relation->getLocalKeyName()],
-                [$relation->getParent(), $relation->getFirstKeyName()],
-                [$relation->getParent(), $relation->getSecondLocalKeyName()],
-                [$relatedModel, $relation->getForeignKeyName()],
+                [$relation->getParent(), Str::afterLast($relation->getFirstKeyName(), '.')],
+                [$relation->getParent(), Str::afterLast($relation->getSecondLocalKeyName(), '.')],
+                [$relatedModel, Str::afterLast($relation->getForeignKeyName(), '.')],
             ],
             default => [],
         };
+
+        if ($relation instanceof MorphTo || $relation instanceof MorphOne) {
+            $keys[] = [$relation instanceof MorphTo ? $currentModel : $relatedModel, $relation->getMorphType()];
+        }
 
         return collect($keys)->every(fn (array $key): bool => SchemaColumnInspector::tableHasColumn(...$key));
     }
