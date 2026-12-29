@@ -942,9 +942,9 @@ class RelationColumnExpressionCompiler
             // A subclass can cross more tables, and its keys can belong to any of them.
             $relation::class === HasOneThrough::class => [
                 [$currentModel, $relation->getLocalKeyName()],
-                [$relation->getParent(), Str::after($relation->getFirstKeyName(), "{$relation->getParent()->getTable()}.")],
-                [$relation->getParent(), Str::after($relation->getSecondLocalKeyName(), "{$relation->getParent()->getTable()}.")],
-                [$relatedModel, Str::after($relation->getForeignKeyName(), "{$relatedModel->getTable()}.")],
+                [$relation->getParent(), Str::chopStart($relation->getFirstKeyName(), "{$relation->getParent()->getTable()}.")],
+                [$relation->getParent(), Str::chopStart($relation->getSecondLocalKeyName(), "{$relation->getParent()->getTable()}.")],
+                [$relatedModel, Str::chopStart($relation->getForeignKeyName(), "{$relatedModel->getTable()}.")],
             ],
             default => [],
         };

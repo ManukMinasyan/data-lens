@@ -350,7 +350,7 @@ class RelationStateCountry extends Country
 
     public function wronglyQualifiedContact(): HasOneThrough
     {
-        return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'posts.country_id', 'user_id');
+        return $this->hasOneThrough(RelationStateContact::class, RelationStateUser::class, 'former_users.country_id', 'user_id');
     }
 
     public function joinedContact(): HasOneThrough
